@@ -1,0 +1,23 @@
+services:
+  mcp:
+    build: .
+    restart: unless-stopped
+    environment:
+      HOST: 0.0.0.0
+      PORT: 3333
+      WORKSPACE_ROOT: /workspace
+      ACCESS_MODE: ${ACCESS_MODE:-restricted}
+      ACCESS_POLICY_FILE: /app/access-policy.json
+      ENABLE_PROCESS_TOOLS: ${ENABLE_PROCESS_TOOLS:-false}
+    volumes:
+      - ./workspace:/workspace
+      - ./access-policy.json:/app/access-policy.json:ro
+    expose:
+      - "3333"
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate --url http://mcp:3333
+    depends_on:
+      - mcp

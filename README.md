@@ -38,6 +38,19 @@ cloudflared tunnel --url http://127.0.0.1:3333
 
 Copie o endereço `https://<nome-aleatorio>.trycloudflare.com` mostrado no terminal e use `https://<nome-aleatorio>.trycloudflare.com/mcp` como URL do servidor no ChatGPT. Quick Tunnels não exigem login nem configuração; a URL muda a cada execução e para de funcionar quando o processo `cloudflared` é encerrado. São destinados a testes. [Quick Tunnels da Cloudflare](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/).
 
+### Executar dentro do Docker
+
+O Compose inicia o MCP e o `cloudflared`; a URL aleatória aparece nos logs:
+
+```bash
+mkdir -p workspace
+docker compose up --build
+```
+
+Copie a URL `trycloudflare.com` exibida nos logs e acrescente `/mcp` para configurar o servidor no ChatGPT. A pasta local `workspace/` é montada em `/workspace` no container. Para encerrar, pressione `Ctrl+C` ou execute `docker compose down`.
+
+Os valores `ACCESS_MODE` e `ENABLE_PROCESS_TOOLS` podem ser definidos no `.env` antes de iniciar o Compose. Se usar `ACCESS_MODE=full`, os comandos são executados dentro do container como o usuário `node`; eles acessam a pasta montada e o ambiente do container, não o sistema operacional do host.
+
 1. Inicie este servidor no computador que contém os arquivos:
 
    ```bash
