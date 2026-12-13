@@ -40,16 +40,16 @@ Copie o endereço `https://<nome-aleatorio>.trycloudflare.com` mostrado no termi
 
 ### Executar dentro do Docker
 
-O Compose inicia o MCP e o `cloudflared`; a URL aleatória aparece nos logs:
+O Compose inicia o MCP e conecta o `cloudflared` ao túnel nomeado, usando o subdomínio configurado na Cloudflare:
 
 ```bash
 mkdir -p workspace
 docker compose up --build
 ```
 
-Copie a URL `trycloudflare.com` exibida nos logs e acrescente `/mcp` para configurar o servidor no ChatGPT. A pasta local `workspace/` é montada em `/workspace` no container. Para encerrar, pressione `Ctrl+C` ou execute `docker compose down`.
+Antes de iniciar, adicione `CLOUDFLARE_TUNNEL_TOKEN=<token-do-tunel>` ao `.env` local. No painel Cloudflare, configure a rota pública do túnel para o subdomínio desejado e o serviço `http://mcp:3333`. O endpoint MCP será `https://<seu-subdominio>/mcp`. No ChatGPT, informe esse endereço e selecione **No authentication**. A pasta local `workspace/` é montada em `/workspace` no container. Para encerrar, pressione `Ctrl+C` ou execute `docker compose down`.
 
-Os valores `ACCESS_MODE` e `ENABLE_PROCESS_TOOLS` podem ser definidos no `.env` antes de iniciar o Compose. Se usar `ACCESS_MODE=full`, os comandos são executados dentro do container como o usuário `node`; eles acessam a pasta montada e o ambiente do container, não o sistema operacional do host.
+Não adicione o token real ao Git. Os valores `ACCESS_MODE` e `ENABLE_PROCESS_TOOLS` também podem ser definidos no `.env`. Se usar `ACCESS_MODE=full`, os comandos são executados dentro do container como o usuário `node`; eles acessam a pasta montada e o ambiente do container, não o sistema operacional do host.
 
 1. Inicie este servidor no computador que contém os arquivos:
 
