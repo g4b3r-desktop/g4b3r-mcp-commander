@@ -21,7 +21,7 @@ services:
     image: cloudflare/cloudflared:latest
     restart: unless-stopped
     network_mode: "service:mcp"
-    command: tunnel --no-autoupdate run
+    command: tunnel --protocol http2 --no-autoupdate run
     environment:
       TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?Defina CLOUDFLARE_TUNNEL_TOKEN no arquivo .env}
     depends_on:
