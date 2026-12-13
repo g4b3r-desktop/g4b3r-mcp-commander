@@ -1,0 +1,318 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { after, before, describe, it } from "node:test";
+
+const token = "integration-test-token-0123456789abcdef";
+let root;
+let outside;
+let port;
+let baseUrl;
+let child;
+let requestId = 0;
+
+async function getFreePort() {
+  const probe = net.createServer();
+  probe.listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const address = probe.address();
+  await new Promise((resolve, reject) => probe.close((error) => error ? reject(error) : resolve()));
+  return address.port;
+}
+
+async function waitForServer(serverProcess = child, serverUrl = baseUrl) {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    if (serverProcess.exitCode !== null) throw new Error(`Servidor encerrou antes de iniciar (código ${serverProcess.exitCode}).`);
+    try {
+      const response = await fetch(`${serverUrl}/health`);
+      if (response.ok) return;
+    } catch {
+      // Aguarda o servidor abrir a porta.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error("Tempo esgotado aguardando o servidor MCP iniciar.");
+}
+
+function parseJsonResponse(contentType, body) {
+  if (contentType.includes("text/event-stream")) {
+    const data = body.split("\n").find((line) => line.startsWith("data: "));
+    if (!data) throw new Error(`Resposta SSE sem evento data: ${body}`);
+    return JSON.parse(data.slice(6));
+  }
+  return body ? JSON.parse(body) : undefined;
+}
+
+async function rpc(method, params = {}, { authenticated = true, url = baseUrl } = {}) {
+  const headers = {
+    "content-type": "application/json",
+    accept: "application/json, text/event-stream",
+  };
+  if (authenticated) headers.authorization = `Bearer ${token}`;
+  const response = await fetch(`${url}/mcp`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ jsonrpc: "2.0", id: ++requestId, method, params }),
+  });
+  const body = await response.text();
+  return { response, result: parseJsonResponse(response.headers.get("content-type") ?? "", body) };
+}
+
+async function callTool(name, args = {}, options = {}) {
+  const { response, result } = await rpc("tools/call", { name, arguments: args }, options);
+  assert.equal(response.status, 200, `tools/call ${name}: ${JSON.stringify(result)}`);
+  return result.result;
+}
+
+function toolText(result) {
+  return result.content?.[0]?.text ?? "";
+}
+
+async function startIsolatedServer({ workspace, mode, processEnabled, policy, tokenValue = "" }) {
+  const policyPath = path.join(path.dirname(workspace), "policy.json");
+  const port = await getFreePort();
+  const url = `http://127.0.0.1:${port}`;
+  await writeFile(policyPath, JSON.stringify(policy), "utf8");
+  const serverProcess = spawn(process.execPath, ["--import", "tsx", "src/index.ts"], {
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      WORKSPACE_ROOT: workspace,
+      HOST: "127.0.0.1",
+      PORT: String(port),
+      MCP_API_TOKEN: tokenValue,
+      ACCESS_MODE: mode,
+      ACCESS_POLICY_FILE: policyPath,
+      ENABLE_PROCESS_TOOLS: String(processEnabled),
+    },
+    stdio: "ignore",
+  });
+  await waitForServer(serverProcess, url);
+  const { response, result } = await rpc("initialize", {
+    protocolVersion: "2024-11-05",
+    capabilities: {},
+    clientInfo: { name: "mode-tests", version: "1.0.0" },
+  }, { authenticated: false, url });
+  assert.equal(response.status, 200, JSON.stringify(result));
+  return { process: serverProcess, url };
+}
+
+async function stopIsolatedServer(serverProcess) {
+  if (serverProcess && serverProcess.exitCode === null) {
+    serverProcess.kill("SIGTERM");
+    await Promise.race([once(serverProcess, "exit"), new Promise((resolve) => setTimeout(resolve, 2_000))]);
+  }
+}
+
+describe("servidor MCP", () => {
+  before(async () => {
+    root = await mkdtemp(path.join(os.tmpdir(), "desktop-commander-root-"));
+    outside = await mkdtemp(path.join(os.tmpdir(), "desktop-commander-outside-"));
+    await writeFile(path.join(outside, "secret.txt"), "conteúdo externo", "utf8");
+    port = await getFreePort();
+    baseUrl = `http://127.0.0.1:${port}`;
+    child = spawn(process.execPath, ["--import", "tsx", "src/index.ts"], {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        WORKSPACE_ROOT: root,
+        HOST: "127.0.0.1",
+        PORT: String(port),
+        MCP_API_TOKEN: token,
+        ACCESS_MODE: "restricted",
+        ACCESS_POLICY_FILE: path.resolve("./access-policy.json"),
+        ENABLE_PROCESS_TOOLS: "false",
+      },
+      stdio: "ignore",
+    });
+    await waitForServer();
+    const { response, result } = await rpc("initialize", {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name: "integration-tests", version: "1.0.0" },
+    });
+    assert.equal(response.status, 200, JSON.stringify(result));
+    assert.equal(result.result.serverInfo.name, "desktop-commander-local");
+  });
+
+  after(async () => {
+    if (child && child.exitCode === null) {
+      child.kill("SIGTERM");
+      await Promise.race([once(child, "exit"), new Promise((resolve) => setTimeout(resolve, 2_000))]);
+    }
+    if (root) await rm(root, { recursive: true, force: true });
+    if (outside) await rm(outside, { recursive: true, force: true });
+  });
+
+  it("exige autenticação Bearer no endpoint MCP", async () => {
+    const { response } = await rpc("tools/list", {}, { authenticated: false });
+    assert.equal(response.status, 401);
+  });
+
+  it("aceita chamadas sem autenticação para uso atrás do Secure MCP Tunnel", async () => {
+    const tunnelRoot = await mkdtemp(path.join(os.tmpdir(), "desktop-commander-tunnel-"));
+    const tunnelPort = await getFreePort();
+    const tunnelUrl = `http://127.0.0.1:${tunnelPort}`;
+    const tunnelServer = spawn(process.execPath, ["--import", "tsx", "src/index.ts"], {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        WORKSPACE_ROOT: tunnelRoot,
+        HOST: "127.0.0.1",
+        PORT: String(tunnelPort),
+        MCP_API_TOKEN: "",
+        ACCESS_MODE: "restricted",
+        ACCESS_POLICY_FILE: path.resolve("./access-policy.json"),
+        ENABLE_PROCESS_TOOLS: "false",
+      },
+      stdio: "ignore",
+    });
+    try {
+      await waitForServer(tunnelServer, tunnelUrl);
+      const { response } = await rpc("tools/list", {}, { authenticated: false, url: tunnelUrl });
+      assert.equal(response.status, 200);
+    } finally {
+      if (tunnelServer.exitCode === null) {
+        tunnelServer.kill("SIGTERM");
+        await Promise.race([once(tunnelServer, "exit"), new Promise((resolve) => setTimeout(resolve, 2_000))]);
+      }
+      await rm(tunnelRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("publica as ferramentas de arquivos, mantendo processos desativados", async () => {
+    const { response, result } = await rpc("tools/list");
+    assert.equal(response.status, 200);
+    const names = result.result.tools.map((tool) => tool.name);
+    assert.ok(names.includes("read_file"));
+    assert.ok(names.includes("write_file"));
+    assert.ok(names.includes("edit_block"));
+    assert.ok(names.includes("search_files"));
+    assert.ok(!names.includes("start_process"));
+    assert.ok(!names.includes("kill_process"));
+  });
+
+  it("cria, lê, edita, busca, move e exclui arquivos", async () => {
+    const created = await callTool("write_file", { path: "docs/note.txt", content: "olá mundo" });
+    assert.equal(created.isError, undefined);
+    assert.equal(await readFile(path.join(root, "docs/note.txt"), "utf8"), "olá mundo");
+
+    const read = await callTool("read_file", { path: "docs/note.txt", offset: 5, length: 5 });
+    assert.equal(toolText(read), "mundo");
+
+    const edited = await callTool("edit_block", { path: "docs/note.txt", old_text: "mundo", new_text: "MCP" });
+    assert.equal(edited.isError, undefined);
+    assert.equal(await readFile(path.join(root, "docs/note.txt"), "utf8"), "olá MCP");
+
+    const matches = await callTool("search_files", { query: "note" });
+    assert.deepEqual(JSON.parse(toolText(matches)), ["docs/note.txt"]);
+
+    const moved = await callTool("move_file", { source: "docs/note.txt", destination: "archive/note.txt" });
+    assert.equal(moved.isError, undefined);
+    assert.equal(await readFile(path.join(root, "archive/note.txt"), "utf8"), "olá MCP");
+
+    const deleted = await callTool("delete_file", { path: "archive/note.txt" });
+    assert.equal(deleted.isError, undefined);
+    await assert.rejects(readFile(path.join(root, "archive/note.txt")));
+  });
+
+  it("bloqueia caminhos absolutos e relativos que saem da raiz", async () => {
+    for (const pathValue of ["../secret.txt", path.join(outside, "secret.txt")]) {
+      const result = await callTool("read_file", { path: pathValue });
+      assert.equal(result.isError, true);
+      assert.match(toolText(result), /fora de WORKSPACE_ROOT/);
+    }
+  });
+
+  it("bloqueia links simbólicos que apontam para fora da raiz", async () => {
+    await symlink(path.join(outside, "secret.txt"), path.join(root, "external-link.txt"));
+    const result = await callTool("read_file", { path: "external-link.txt" });
+    assert.equal(result.isError, true);
+    assert.match(toolText(result), /link simbólico/);
+  });
+
+  it("recusa substituir blocos de texto ambíguos", async () => {
+    await mkdir(path.join(root, "ambiguous"), { recursive: true });
+    await writeFile(path.join(root, "ambiguous", "file.txt"), "eco eco", "utf8");
+    const result = await callTool("edit_block", { path: "ambiguous/file.txt", old_text: "eco", new_text: "novo" });
+    assert.equal(result.isError, true);
+    assert.match(toolText(result), /mais de uma vez/);
+  });
+
+  it("no modo restrito, executa apenas comandos nomeados no arquivo de política", async () => {
+    const temp = await mkdtemp(path.join(os.tmpdir(), "desktop-commander-restricted-"));
+    const workspace = path.join(temp, "workspace");
+    const allowed = path.join(temp, "allowed");
+    await mkdir(workspace, { recursive: true });
+    await mkdir(allowed, { recursive: true });
+    const server = await startIsolatedServer({
+      workspace,
+      mode: "restricted",
+      processEnabled: true,
+      policy: {
+        allowedPaths: [workspace, allowed],
+        commands: { "node version": { executable: process.execPath, args: ["--version"] } },
+      },
+    });
+    try {
+      const blocked = await callTool("start_process", { command: "node -e arbitrary-code" }, { url: server.url, authenticated: false });
+      assert.equal(blocked.isError, true);
+      assert.match(toolText(blocked), /não permitido no modo restrito/);
+
+      const started = await callTool("start_process", { command: "node version" }, { url: server.url, authenticated: false });
+      assert.equal(started.isError, undefined);
+      const processId = JSON.parse(toolText(started)).process_id;
+      let output = { output: "", running: true };
+      const deadline = Date.now() + 3_000;
+      while (output.running && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        const read = await callTool("read_process_output", { process_id: processId }, { url: server.url, authenticated: false });
+        output = JSON.parse(toolText(read));
+      }
+      assert.match(output.output, /^v\d/);
+
+      const extraFile = path.join(allowed, "allowed.txt");
+      await writeFile(extraFile, "permitido", "utf8");
+      const read = await callTool("read_file", { path: extraFile }, { url: server.url, authenticated: false });
+      assert.equal(toolText(read), "permitido");
+      const denied = await callTool("read_file", { path: path.join(temp, "secret.txt") }, { url: server.url, authenticated: false });
+      assert.equal(denied.isError, true);
+    } finally {
+      await stopIsolatedServer(server.process);
+      await rm(temp, { recursive: true, force: true });
+    }
+  });
+
+  it("no modo full, permite caminho externo e comando arbitrário", async () => {
+    const temp = await mkdtemp(path.join(os.tmpdir(), "desktop-commander-full-"));
+    const workspace = path.join(temp, "workspace");
+    await mkdir(workspace, { recursive: true });
+    const externalFile = path.join(temp, "outside-workspace.txt");
+    await writeFile(externalFile, "acesso total", "utf8");
+    const server = await startIsolatedServer({ workspace, mode: "full", processEnabled: true, policy: { allowedPaths: [], commands: {} } });
+    try {
+      const read = await callTool("read_file", { path: externalFile }, { url: server.url, authenticated: false });
+      assert.equal(toolText(read), "acesso total");
+
+      const started = await callTool("start_process", { command: "printf modo-full" }, { url: server.url, authenticated: false });
+      assert.equal(started.isError, undefined);
+      const processId = JSON.parse(toolText(started)).process_id;
+      let output = { output: "", running: true };
+      const deadline = Date.now() + 3_000;
+      while (output.running && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        const result = await callTool("read_process_output", { process_id: processId }, { url: server.url, authenticated: false });
+        output = JSON.parse(toolText(result));
+      }
+      assert.match(output.output, /modo-full/);
+    } finally {
+      await stopIsolatedServer(server.process);
+      await rm(temp, { recursive: true, force: true });
+    }
+  });
+});
