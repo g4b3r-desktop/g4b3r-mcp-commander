@@ -245,7 +245,8 @@ return server;
 
 const app = express();
 app.use(express.json({ limit: "2mb" }));
-app.get("/health", (_req, res) => res.json({ status: "ok", name: "desktop-commander-local", process_tools: processToolsEnabled }));
+app.use(express.static(path.resolve("./public")));
+app.get("/health", (_req, res) => res.json({ status: "ok", name: "desktop-commander-local", access_mode: accessMode, process_tools: processToolsEnabled }));
 app.all("/mcp", async (req, res) => {
   if (token) {
     const authorization = req.header("authorization") ?? "";

@@ -123,6 +123,10 @@ Esse é o conjunto anunciado pelo servidor com `ACCESS_MODE=restricted` e `ENABL
 
 Ao definir `ENABLE_PROCESS_TOOLS=true`, o modo restrito também anuncia os controles de processo; `start_process` só aceita os nomes definidos em `commands` no arquivo de política. No modo full, `start_process` aceita qualquer comando de shell.
 
+## Interface web
+
+Abra `/` no endereço do servidor para usar o painel web de arquivos. Ele permite navegar, buscar, criar, editar e excluir arquivos dentro do escopo do modo ativo. A aba de terminal aparece quando `ENABLE_PROCESS_TOOLS=true`. O endpoint MCP permanece em `/mcp`.
+
 ## Desenvolvimento
 
 ```bash
