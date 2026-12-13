@@ -189,12 +189,17 @@ describe("servidor MCP", () => {
     const { response, result } = await rpc("tools/list");
     assert.equal(response.status, 200);
     const names = result.result.tools.map((tool) => tool.name);
-    assert.ok(names.includes("read_file"));
-    assert.ok(names.includes("write_file"));
-    assert.ok(names.includes("edit_block"));
-    assert.ok(names.includes("search_files"));
-    assert.ok(!names.includes("start_process"));
-    assert.ok(!names.includes("kill_process"));
+    assert.deepEqual(names.sort(), [
+      "create_directory",
+      "delete_file",
+      "edit_block",
+      "get_file_info",
+      "list_directory",
+      "move_file",
+      "read_file",
+      "search_files",
+      "write_file",
+    ]);
   });
 
   it("cria, lê, edita, busca, move e exclui arquivos", async () => {
@@ -225,7 +230,7 @@ describe("servidor MCP", () => {
     for (const pathValue of ["../secret.txt", path.join(outside, "secret.txt")]) {
       const result = await callTool("read_file", { path: pathValue });
       assert.equal(result.isError, true);
-      assert.match(toolText(result), /fora de WORKSPACE_ROOT/);
+      assert.match(toolText(result), /fora das pastas permitidas/);
     }
   });
 

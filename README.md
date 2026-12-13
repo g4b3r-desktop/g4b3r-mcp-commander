@@ -78,16 +78,37 @@ Neste modo, qualquer pessoa na internet que encontrar a URL poderá chamar as fe
 
 O ChatGPT Web aceita OAuth ou nenhuma autenticação para custom MCP, não um Bearer estático. Para publicar um plugin reutilizável por outras contas no diretório do ChatGPT, ainda seria necessário implementar OAuth e seguir o processo de publicação. O Desktop Commander remoto também tem um serviço de relay e um agente local pareado por conta.
 
-## Ferramentas
+## Modos de acesso
 
-Por padrão, o servidor oferece:
+Defina `ACCESS_MODE` no `.env`:
+
+- `restricted` (padrão): as ferramentas de arquivos só acessam `WORKSPACE_ROOT`, a menos que `allowedPaths` em `ACCESS_POLICY_FILE` liste outras pastas. Caminhos adicionais precisam existir; podem ser relativos ao arquivo de política ou absolutos.
+- `full`: ferramentas de arquivo aceitam caminhos absolutos de todo o sistema, e comandos usam o shell do usuário que iniciou o servidor.
+
+O arquivo [access-policy.json](./access-policy.json) configura o modo restrito. `allowedPaths: []` usa apenas `WORKSPACE_ROOT`. Em `commands`, cada chave é o nome exato que a ferramenta `start_process` aceita; `executable` e `args` são os valores fixos executados sem shell. Exemplo: `"npm test": { "executable": "npm", "args": ["test"] }`.
+
+Para habilitar execução de processos, use uma destas configurações no `.env` e reinicie `npm start`:
+
+```env
+# Restrito: só pastas e nomes de comando de access-policy.json
+ACCESS_MODE=restricted
+ENABLE_PROCESS_TOOLS=true
+
+# Total liberdade: qualquer caminho e comando shell do usuário do servidor
+ACCESS_MODE=full
+ENABLE_PROCESS_TOOLS=true
+```
+
+As ferramentas de processo ficam desativadas inicialmente. Para habilitar `start_process`, `read_process_output`, `list_processes` e `kill_process`, configure `ENABLE_PROCESS_TOOLS=true`. No modo restrito, só funciona o comando declarado na política; no modo full, `start_process` aceita qualquer comando de shell. O modo full e as ferramentas de processo usam as permissões do usuário local.
+
+## Ferramentas padrão do modo restrito
 
 - `list_directory`, `read_file`, `write_file`, `edit_block`
 - `create_directory`, `move_file`, `delete_file`, `get_file_info`, `search_files`
 
-Todos os caminhos de arquivo ficam limitados a `WORKSPACE_ROOT`, inclusive quando há links simbólicos. `edit_block` exige que o trecho apareça uma única vez. `delete_file` remove diretórios somente quando `recursive=true`.
+Esse é o conjunto anunciado pelo servidor com `ACCESS_MODE=restricted` e `ENABLE_PROCESS_TOOLS=false`. A aplicação verifica links simbólicos para evitar saídas das pastas permitidas. `edit_block` exige que o trecho apareça uma única vez. `delete_file` remove diretórios somente quando `recursive=true`.
 
-Ferramentas de processo podem executar comandos arbitrários do sistema. Elas ficam desligadas por padrão. Para ativá-las, configure `ENABLE_PROCESS_TOOLS=true` e reinicie o servidor. Isso adiciona `start_process`, `read_process_output`, `list_processes` e `kill_process`. Comandos executam com as permissões do usuário que iniciou o servidor; executar processos não fica restrito à pasta raiz, ainda que o diretório de trabalho inicial seja limitado.
+Ao definir `ENABLE_PROCESS_TOOLS=true`, o modo restrito também anuncia os controles de processo; `start_process` só aceita os nomes definidos em `commands` no arquivo de política. No modo full, `start_process` aceita qualquer comando de shell.
 
 ## Desenvolvimento
 
@@ -97,4 +118,4 @@ npm test
 npm run typecheck
 ```
 
-Os testes de integração iniciam o servidor com diretórios temporários e cobrem autenticação, protocolo MCP, ferramentas de arquivo e bloqueios de acesso fora da raiz.
+Os testes de integração iniciam o servidor com diretórios temporários e cobrem autenticação, protocolo MCP, ferramentas de arquivo, limites do modo restrito e execução no modo full.

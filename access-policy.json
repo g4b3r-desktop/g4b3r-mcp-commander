@@ -1,0 +1,13 @@
+{
+  "allowedPaths": [],
+  "commands": {
+    "node version": {
+      "executable": "node",
+      "args": ["--version"]
+    },
+    "npm test": {
+      "executable": "npm",
+      "args": ["test"]
+    }
+  }
+}
