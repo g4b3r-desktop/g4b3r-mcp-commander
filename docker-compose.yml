@@ -12,12 +12,15 @@ services:
     volumes:
       - ./workspace:/workspace
       - ./access-policy.json:/app/access-policy.json:ro
+    ports:
+      - "127.0.0.1:6081:6080"
     expose:
       - "3333"
 
   cloudflared:
     image: cloudflare/cloudflared:latest
     restart: unless-stopped
+    network_mode: "service:mcp"
     command: tunnel --no-autoupdate run
     environment:
       TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?Defina CLOUDFLARE_TUNNEL_TOKEN no arquivo .env}

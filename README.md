@@ -53,6 +53,8 @@ Não adicione o token real ao Git. Os valores `ACCESS_MODE` e `ENABLE_PROCESS_TO
 
 O container usa Debian 13 Trixie com Node.js 24 (`node:24-trixie-slim`) e instala o mesmo conjunto de pacotes APT da imagem em `.docker/chat-gpt-web`: XFCE, Firefox, Git/GitHub CLI, Python/PySide6, FFmpeg, Vulkan, ferramentas de compilação e bibliotecas gráficas.
 
+A tela gráfica do container fica disponível **somente na própria máquina** em `http://localhost:6081/vnc.html?autoconnect=true&resize=remote`. No XFCE, abra o menu Aplicativos e inicie Firefox ou outro programa instalado. A porta local 6081 é vinculada a `127.0.0.1`; ela não passa pelo túnel Cloudflare. O túnel continua servindo apenas o MCP e a interface web em `/`.
+
 1. Inicie este servidor no computador que contém os arquivos:
 
    ```bash

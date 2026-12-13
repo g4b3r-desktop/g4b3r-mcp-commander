@@ -71,8 +71,10 @@ COPY --chown=node:node tsconfig.json access-policy.json ./
 COPY --chown=node:node src ./src
 COPY --chown=node:node public ./public
 RUN install -d -m 0755 -o node -g node /workspace
+COPY docker/start-desktop.sh /usr/local/bin/start-desktop
+RUN chmod 0755 /usr/local/bin/start-desktop
 
 USER node
 
 EXPOSE 3333
-CMD ["npm", "start"]
+ENTRYPOINT ["/usr/local/bin/start-desktop"]
