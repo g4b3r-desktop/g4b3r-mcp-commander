@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title">
+  <title id="title">G4B3R Commander</title>
+  <rect width="64" height="64" rx="16" fill="#9be15d"/>
+  <rect x="9" y="9" width="46" height="39" rx="7" fill="#101113"/>
+  <path d="M10 21h44" stroke="#30363a" stroke-width="2"/>
+  <circle cx="16" cy="15" r="2" fill="#9be15d"/>
+  <circle cx="23" cy="15" r="2" fill="#718b56"/>
+  <circle cx="30" cy="15" r="2" fill="#526642"/>
+  <path d="m19 29 8 6-8 6" fill="none" stroke="#b6f27e" stroke-linecap="round" stroke-linejoin="round" stroke-width="3.5"/>
+  <path d="M32 41h12" stroke="#b6f27e" stroke-linecap="round" stroke-width="3.5"/>
+  <path d="M28 48v5m8-5v5m-15 3h30" fill="none" stroke="#101113" stroke-linecap="round" stroke-width="3.5"/>
+</svg>
