@@ -51,6 +51,8 @@ Antes de iniciar, adicione `CLOUDFLARE_TUNNEL_TOKEN=<token-do-tunel>` ao `.env` 
 
 Não adicione o token real ao Git. Os valores `ACCESS_MODE` e `ENABLE_PROCESS_TOOLS` também podem ser definidos no `.env`. Se usar `ACCESS_MODE=full`, os comandos são executados dentro do container como o usuário `node`; eles acessam a pasta montada e o ambiente do container, não o sistema operacional do host.
 
+O container usa Debian 13 Trixie com Node.js 24 (`node:24-trixie-slim`) e instala o mesmo conjunto de pacotes APT da imagem em `.docker/chat-gpt-web`: XFCE, Firefox, Git/GitHub CLI, Python/PySide6, FFmpeg, Vulkan, ferramentas de compilação e bibliotecas gráficas.
+
 1. Inicie este servidor no computador que contém os arquivos:
 
    ```bash
