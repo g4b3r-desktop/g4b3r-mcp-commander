@@ -2,6 +2,7 @@ services:
   mcp:
     build: .
     restart: unless-stopped
+    gpus: all
     environment:
       HOST: 0.0.0.0
       PORT: 3333
@@ -9,9 +10,19 @@ services:
       ACCESS_MODE: ${ACCESS_MODE:-restricted}
       ACCESS_POLICY_FILE: /app/access-policy.json
       ENABLE_PROCESS_TOOLS: ${ENABLE_PROCESS_TOOLS:-false}
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: all
     volumes:
       - ./workspace:/workspace
       - ./access-policy.json:/app/access-policy.json:ro
+      - type: bind
+        source: ${NVIDIA_ICD_PATH:-/usr/share/vulkan/icd.d/nvidia_icd.json}
+        target: /usr/share/vulkan/icd.d/nvidia_icd.json
+        read_only: true
+      - type: bind
+        source: ${NVIDIA_EGL_MANIFEST:-/usr/share/glvnd/egl_vendor.d/10_nvidia.json}
+        target: /usr/share/glvnd/egl_vendor.d/10_nvidia.json
+        read_only: true
     ports:
       - "127.0.0.1:6081:6080"
     expose:

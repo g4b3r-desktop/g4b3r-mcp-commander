@@ -62,6 +62,11 @@ RUN apt-get update \
         xvfb \
     && rm -rf /var/lib/apt/lists/*
 
+RUN install -d -m 0755 /usr/share/vulkan/icd.d /usr/share/glvnd/egl_vendor.d \
+    && touch \
+        /usr/share/vulkan/icd.d/nvidia_icd.json \
+        /usr/share/glvnd/egl_vendor.d/10_nvidia.json
+
 WORKDIR /app
 
 COPY package.json package-lock.json ./

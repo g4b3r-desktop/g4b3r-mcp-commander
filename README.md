@@ -55,6 +55,22 @@ O container usa Debian 13 Trixie com Node.js 24 (`node:24-trixie-slim`) e instal
 
 A tela gráfica do container fica disponível **somente na própria máquina** em `http://localhost:6081/vnc.html?autoconnect=true&resize=remote`. No XFCE, abra o menu Aplicativos e inicie Firefox ou outro programa instalado. A porta local 6081 é vinculada a `127.0.0.1`; ela não passa pelo túnel Cloudflare. O túnel continua servindo apenas o MCP e a interface web em `/`.
 
+### Usar a GPU NVIDIA com o renderer
+
+O container principal encaminha a GPU NVIDIA pelo NVIDIA Container Toolkit e
+expõe os manifestos Vulkan/EGL do host. Com o container principal já iniciado:
+
+```bash
+docker compose exec mcp sh -lc 'DISPLAY= vulkaninfo --summary'
+docker compose exec mcp sh -lc 'cmake -S /workspace/g4b3r-renderer -B /workspace/g4b3r-renderer/build/docker -DCMAKE_BUILD_TYPE=Release -DFUTURA_ENABLE_VALIDATION_LAYERS=OFF && cmake --build /workspace/g4b3r-renderer/build/docker --target FuturaGameEngine --parallel 2'
+docker compose exec mcp sh -lc 'cd /workspace/g4b3r-renderer/build/docker/bin && ./FuturaGameEngine'
+```
+
+O primeiro comando deve listar a GPU NVIDIA. O renderer abre na tela XFCE
+acessível pelo endereço noVNC acima. O host precisa ter o NVIDIA Container
+Toolkit configurado; se os manifestos do driver estiverem em outros caminhos,
+defina `NVIDIA_ICD_PATH` e `NVIDIA_EGL_MANIFEST` no `.env`.
+
 1. Inicie este servidor no computador que contém os arquivos:
 
    ```bash
