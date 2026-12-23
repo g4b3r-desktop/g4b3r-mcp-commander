@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
+PROJECT_DIR="$(cd -- "$(dirname -- "$SCRIPT_PATH")/.." && pwd)"
+
+action="${1:-start}"
+if (($# > 0)); then
+  shift
+fi
+
+host_display=false
+docker_control=false
+for option in "$@"; do
+  case "$option" in
+    --host-display) host_display=true ;;
+    --docker-control) docker_control=true ;;
+    *)
+      echo "Uso: desktop-commander [start|restart] [--host-display] [--docker-control] | [stop|status|logs] [--docker-control]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ "$host_display" == true && "$action" != "start" && "$action" != "restart" ]]; then
+  echo "Erro: --host-display só pode ser usado com start ou restart." >&2
+  exit 2
+fi
+
+if [[ "$docker_control" == true ]]; then
+  if [[ ! -S /var/run/docker.sock ]]; then
+    echo "Erro: /var/run/docker.sock não está disponível no host." >&2
+    exit 1
+  fi
+  export DOCKER_SOCKET_GID="${DOCKER_SOCKET_GID:-$(stat -c '%g' /var/run/docker.sock)}"
+fi
+
+if ! command -v docker >/dev/null 2>&1; then
+  echo "Erro: Docker não está instalado ou não está no PATH." >&2
+  exit 127
+fi
+
+if ! docker compose version >/dev/null 2>&1; then
+  echo "Erro: o plugin Docker Compose não está instalado." >&2
+  exit 127
+fi
+
+cd "$PROJECT_DIR"
+export PROJECT_DIR
+mkdir -p workspace
+
+compose_files=(-f docker-compose.yml)
+
+if [[ "$docker_control" == true ]]; then
+  compose_files+=(-f docker-compose.docker-control.yml)
+fi
+
+if [[ "$action" == "start" || "$action" == "restart" ]]; then
+  if [[ "$host_display" == true ]]; then
+    export DISPLAY="${DISPLAY:-:0}"
+    export XAUTHORITY="${XAUTHORITY:-${HOME}/.Xauthority}"
+    if [[ ! -f "$XAUTHORITY" ]]; then
+      echo "Erro: arquivo XAUTHORITY não encontrado: $XAUTHORITY" >&2
+      exit 1
+    fi
+    compose_files+=(-f docker-compose.host-display.yml)
+    echo "Usando o display gráfico do host: $DISPLAY"
+  fi
+
+  case "${AUDIO_ENABLED:-true}" in
+    true)
+      pulse_socket="${PULSE_SOCKET:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pulse/native}"
+      pulse_cookie="${PULSE_COOKIE:-${HOME}/.config/pulse/cookie}"
+      if [[ -S "$pulse_socket" && -f "$pulse_cookie" ]]; then
+        export PULSE_SOCKET="$pulse_socket"
+        export PULSE_COOKIE="$pulse_cookie"
+        compose_files+=(-f docker-compose.audio.yml)
+        echo "Áudio do host habilitado via PulseAudio/PipeWire."
+      else
+        echo "Áudio do host indisponível: socket ou cookie PulseAudio não encontrado." >&2
+        echo "Defina PULSE_SOCKET e PULSE_COOKIE ou AUDIO_ENABLED=false." >&2
+      fi
+      ;;
+    false) ;;
+    *)
+      echo "Erro: AUDIO_ENABLED deve ser true ou false." >&2
+      exit 2
+      ;;
+  esac
+fi
+
+case "$action" in
+  start)
+    docker compose "${compose_files[@]}" up --build
+    ;;
+  stop)
+    docker compose "${compose_files[@]}" down
+    ;;
+  restart)
+    docker compose "${compose_files[@]}" up --build --force-recreate
+    ;;
+  status)
+    docker compose "${compose_files[@]}" ps
+    ;;
+  logs)
+    docker compose "${compose_files[@]}" logs --follow
+    ;;
+  *)
+    echo "Uso: desktop-commander [start|restart] [--host-display] [--docker-control] | [stop|status|logs] [--docker-control]" >&2
+    exit 2
+    ;;
+esac

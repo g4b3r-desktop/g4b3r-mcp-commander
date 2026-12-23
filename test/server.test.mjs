@@ -154,6 +154,29 @@ describe("servidor MCP", () => {
     assert.equal(response.status, 401);
   });
 
+  it("envia keepalive rapidamente ao abrir o stream SSE", async () => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5_000);
+    let reader;
+    try {
+      const response = await fetch(`${baseUrl}/mcp`, {
+        headers: {
+          accept: "text/event-stream",
+          authorization: `Bearer ${token}`,
+        },
+        signal: controller.signal,
+      });
+      assert.equal(response.status, 200);
+      assert.match(response.headers.get("content-type") ?? "", /text\/event-stream/);
+      reader = response.body.getReader();
+      const { value } = await reader.read();
+      assert.match(new TextDecoder().decode(value), /: keepalive/);
+    } finally {
+      clearTimeout(timeout);
+      await reader?.cancel();
+    }
+  });
+
   it("aceita chamadas sem autenticação para uso atrás do Secure MCP Tunnel", async () => {
     const tunnelRoot = await mkdtemp(path.join(os.tmpdir(), "desktop-commander-tunnel-"));
     const tunnelPort = await getFreePort();

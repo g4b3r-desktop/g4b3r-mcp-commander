@@ -1,0 +1,13 @@
+services:
+  mcp:
+    environment:
+      PULSE_SERVER: unix:/tmp/pulse/native
+      PULSE_COOKIE: /tmp/pulse-cookie
+    volumes:
+      - type: bind
+        source: ${PULSE_SOCKET:?Defina PULSE_SOCKET para o socket PulseAudio/PipeWire do host}
+        target: /tmp/pulse/native
+      - type: bind
+        source: ${PULSE_COOKIE:?Defina PULSE_COOKIE para o cookie PulseAudio do host}
+        target: /tmp/pulse-cookie
+        read_only: true

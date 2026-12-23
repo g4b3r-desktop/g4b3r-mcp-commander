@@ -1,7 +1,7 @@
 import "dotenv/config";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdir, readFile, readdir, rename, rm, stat, writeFile, realpath } from "node:fs/promises";
+import { appendFile, cp, lstat, mkdir, readFile, readdir, rename, rm, stat, writeFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import express from "express";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -11,10 +11,17 @@ import { z } from "zod";
 const root = path.resolve(process.env.WORKSPACE_ROOT ?? "./workspace");
 const token = process.env.MCP_API_TOKEN;
 const processToolsEnabled = process.env.ENABLE_PROCESS_TOOLS === "true";
+const dockerToolsEnabled = process.env.ENABLE_DOCKER_TOOLS === "true";
 const accessMode = process.env.ACCESS_MODE ?? "restricted";
 const policyPath = path.resolve(process.env.ACCESS_POLICY_FILE ?? "./access-policy.json");
+const stateRoot = path.resolve(process.env.COMMANDER_STATE_DIR ?? "./state");
+const snapshotRoot = path.join(stateRoot, "snapshots");
+const auditLogPath = path.join(stateRoot, "audit.jsonl");
+const snapshotMaxBytes = Number(process.env.SNAPSHOT_MAX_BYTES ?? 25_000_000);
+const snapshotRetention = Number(process.env.SNAPSHOT_RETENTION ?? 100);
 const processes = new Map<string, { child: ChildProcess; output: string; done: boolean; exitCode: number | null }>();
 const maxOutput = 256_000;
+const maxBinaryWriteBytes = 100_000_000;
 
 if (token && (token.length < 24 || token === "troque-por-um-token-longo")) {
   throw new Error("MCP_API_TOKEN, quando definido, precisa ter pelo menos 24 caracteres.");
@@ -22,13 +29,110 @@ if (token && (token.length < 24 || token === "troque-por-um-token-longo")) {
 if (accessMode !== "full" && accessMode !== "restricted") {
   throw new Error("ACCESS_MODE deve ser 'full' ou 'restricted'.");
 }
+if (!Number.isSafeInteger(snapshotMaxBytes) || snapshotMaxBytes < 1 || !Number.isSafeInteger(snapshotRetention) || snapshotRetention < 1) {
+  throw new Error("SNAPSHOT_MAX_BYTES e SNAPSHOT_RETENTION precisam ser inteiros positivos.");
+}
 
 await mkdir(root, { recursive: true });
+await mkdir(snapshotRoot, { recursive: true });
 const workspaceRoot = await realpath(root);
+
+async function audit(event: Record<string, unknown>): Promise<void> {
+  await appendFile(auditLogPath, `${JSON.stringify({ timestamp: new Date().toISOString(), ...event })}\n`, "utf8");
+}
+
+function redactSecret(value: string): string {
+  return value
+    .replace(/((?:token|password|passwd|secret|api[_-]?key|authorization)=)([^\s&]+)/ig, "$1[REDACTED]")
+    .replace(/(--?(?:token|password|passwd|secret|api[_-]?key|authorization)\s+)([^\s]+)/ig, "$1[REDACTED]")
+    .replace(/(authorization:\s*bearer\s+|bearer\s+)([^\s]+)/ig, "$1[REDACTED]");
+}
+
+async function treeBytes(target: string): Promise<number> {
+  const info = await lstat(target);
+  if (info.isSymbolicLink()) return 0;
+  if (info.isFile()) return info.size;
+  if (!info.isDirectory()) throw new Error(`Tipo de arquivo não suportado para snapshot: ${target}`);
+  let total = 0;
+  for (const entry of await readdir(target)) total += await treeBytes(path.join(target, entry));
+  return total;
+}
+
+async function createSnapshot(action: string, targets: string[], description = "", preserveId?: string): Promise<{ id: string; targets: string[] }> {
+  const id = `${new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14)}-${randomUUID().slice(0, 8)}`;
+  const directory = path.join(snapshotRoot, id);
+  await mkdir(path.join(directory, "data"), { recursive: true });
+  const entries: Array<{ target: string; exists: boolean; data?: string }> = [];
+  let bytes = 0;
+  try {
+    for (let index = 0; index < targets.length; index++) {
+      const target = targets[index];
+      try {
+        await lstat(target);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+          entries.push({ target, exists: false });
+          continue;
+        }
+        throw error;
+      }
+      bytes += await treeBytes(target);
+      if (bytes > snapshotMaxBytes) throw new Error(`Snapshot excede o limite de ${snapshotMaxBytes} bytes.`);
+      const data = path.join("data", String(index));
+      await cp(target, path.join(directory, data), { recursive: true, dereference: false, preserveTimestamps: true, verbatimSymlinks: true });
+      entries.push({ target, exists: true, data });
+    }
+    await writeFile(path.join(directory, "manifest.json"), JSON.stringify({ id, createdAt: new Date().toISOString(), action, description, entries }, null, 2), "utf8");
+  } catch (error) {
+    await rm(directory, { recursive: true, force: true });
+    throw error;
+  }
+  await audit({ type: "snapshot", snapshot_id: id, action, description, paths: targets });
+  const snapshots = (await readdir(snapshotRoot, { withFileTypes: true }))
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort();
+  const expiredCandidates = snapshots.filter((snapshot) => snapshot !== preserveId);
+  for (const expired of expiredCandidates.slice(0, Math.max(0, snapshots.length - snapshotRetention))) {
+    await rm(path.join(snapshotRoot, expired), { recursive: true, force: true });
+  }
+  return { id, targets };
+}
+
+async function restoreSnapshot(id: string): Promise<{ restored: string[]; recoverySnapshot: string }> {
+  if (!/^[0-9]{14}-[a-f0-9]{8}$/.test(id)) throw new Error("Identificador de snapshot inválido.");
+  const directory = path.join(snapshotRoot, id);
+  const manifest = JSON.parse(await readFile(path.join(directory, "manifest.json"), "utf8")) as {
+    id: string;
+    entries: Array<{ target: string; exists: boolean; data?: string }>;
+    action: string;
+  };
+  if (manifest.id !== id || !Array.isArray(manifest.entries) || manifest.entries.length < 1 || manifest.entries.length > 50) {
+    throw new Error("Manifesto de snapshot inválido.");
+  }
+  for (const entry of manifest.entries) {
+    if (typeof entry.target !== "string" || typeof entry.exists !== "boolean" || (entry.data !== undefined && !/^data\/\d+$/.test(entry.data)) || (entry.exists && !entry.data) || (!entry.exists && entry.data)) {
+      throw new Error("Manifesto de snapshot inválido.");
+    }
+    const { target, boundary } = resolveAllowedPath(entry.target);
+    if (target === boundary || target === path.parse(target).root) throw new Error("O snapshot tenta restaurar uma raiz protegida.");
+    await verifyNoSymlinkEscape(target, boundary, true);
+  }
+  const recovery = await createSnapshot("before_restore", manifest.entries.map((entry) => entry.target), `Antes de restaurar ${id}`, id);
+  for (const entry of manifest.entries) {
+    await rm(entry.target, { recursive: true, force: true });
+    if (entry.exists && entry.data) {
+      await mkdir(path.dirname(entry.target), { recursive: true });
+      await cp(path.join(directory, entry.data), entry.target, { recursive: true, dereference: false, preserveTimestamps: true, verbatimSymlinks: true });
+    }
+  }
+  await audit({ type: "restore", snapshot_id: id, recovery_snapshot: recovery.id, paths: manifest.entries.map((entry) => entry.target) });
+  return { restored: manifest.entries.map((entry) => entry.target), recoverySnapshot: recovery.id };
+}
 
 type AccessPolicy = {
   allowedPaths?: string[];
-  commands?: Record<string, { executable: string; args?: string[] }>;
+  commands?: Record<string, { executable: string; args?: string[]; allowArgs?: boolean }>;
 };
 
 let accessPolicy: AccessPolicy = {};
@@ -53,7 +157,7 @@ if (accessMode === "restricted") {
     catch { throw new Error(`Pasta permitida não encontrada: ${item}`); }
   }));
   for (const [label, command] of Object.entries(accessPolicy.commands ?? {})) {
-    if (!label.trim() || !command || typeof command.executable !== "string" || !command.executable.trim() || (command.args !== undefined && (!Array.isArray(command.args) || command.args.some((arg) => typeof arg !== "string")))) {
+    if (!label.trim() || !command || typeof command.executable !== "string" || !command.executable.trim() || (command.args !== undefined && (!Array.isArray(command.args) || command.args.some((arg) => typeof arg !== "string"))) || (command.allowArgs !== undefined && typeof command.allowArgs !== "boolean")) {
       throw new Error(`Comando inválido em ACCESS_POLICY_FILE: ${label}`);
     }
   }
@@ -100,6 +204,24 @@ async function verifyNoSymlinkEscape(target: string, boundary: string, allowMiss
 
 const text = (value: unknown) => ({ content: [{ type: "text" as const, text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }] });
 
+const mimeTypes: Record<string, string> = {
+  ".avif": "image/avif", ".bmp": "image/bmp", ".gif": "image/gif", ".jpeg": "image/jpeg", ".jpg": "image/jpeg", ".png": "image/png", ".svg": "image/svg+xml", ".tif": "image/tiff", ".tiff": "image/tiff", ".webp": "image/webp",
+  ".pdf": "application/pdf", ".doc": "application/msword", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document", ".odt": "application/vnd.oasis.opendocument.text",
+  ".xls": "application/vnd.ms-excel", ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".ppt": "application/vnd.ms-powerpoint", ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ".zip": "application/zip", ".gz": "application/gzip", ".tar": "application/x-tar", ".7z": "application/x-7z-compressed", ".rar": "application/vnd.rar",
+  ".mp3": "audio/mpeg", ".wav": "audio/wav", ".ogg": "audio/ogg", ".mp4": "video/mp4", ".webm": "video/webm",
+};
+
+function mimeTypeFor(filePath: string): string {
+  return mimeTypes[path.extname(filePath).toLowerCase()] ?? "application/octet-stream";
+}
+
+function decodeUtf8(buffer: Buffer): string | undefined {
+  if (buffer.includes(0)) return undefined;
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(buffer); }
+  catch { return undefined; }
+}
+
 function createMcpServer(): McpServer {
 const server = new McpServer({ name: "desktop-commander-local", version: "0.1.0" });
 server.tool("list_directory", "Lista arquivos e diretórios dentro da pasta autorizada.", { path: z.string().default(".") }, async ({ path: p }) => {
@@ -109,22 +231,60 @@ server.tool("list_directory", "Lista arquivos e diretórios dentro da pasta auto
   return text(entries.map((e) => ({ name: e.name, type: e.isDirectory() ? "directory" : e.isFile() ? "file" : "other" })));
 });
 
-server.tool("read_file", "Lê texto de um arquivo da pasta autorizada. Pode limitar o tamanho da leitura.", {
-  path: z.string(), offset: z.number().int().min(0).default(0), length: z.number().int().min(1).max(1_000_000).default(100_000),
+server.tool("read_file", "Lê arquivos de texto e binários da pasta autorizada. Imagens são retornadas como imagens; outros arquivos binários são retornados como recursos MCP. Pode limitar leituras binárias por offset e tamanho.", {
+  path: z.string(), offset: z.number().int().min(0).default(0), length: z.number().int().min(1).max(10_000_000).optional(),
 }, async ({ path: p, offset, length }) => {
   const { target, boundary } = resolveAllowedPath(p);
   await verifyNoSymlinkEscape(target, boundary);
-  const handle = await readFile(target);
-  return text(handle.subarray(offset, offset + length).toString("utf8"));
+  const data = await readFile(target);
+  const mimeType = mimeTypeFor(target);
+  if (mimeType.startsWith("image/")) {
+    if (data.length > 10_000_000) throw new Error("Imagem maior que o limite de 10 MB para uma única resposta MCP.");
+    if (offset !== 0 || (length !== undefined && length < data.length)) throw new Error("Imagens precisam ser lidas por inteiro; omita offset e length.");
+    return { content: [{ type: "image" as const, data: data.toString("base64"), mimeType }] };
+  }
+
+  const decoded = decodeUtf8(data);
+  if (mimeType === "application/octet-stream" && decoded !== undefined) {
+    return text(data.subarray(offset, offset + (length ?? 100_000)).toString("utf8"));
+  }
+
+  const chunkLength = length ?? 1_000_000;
+  const chunk = data.subarray(offset, offset + chunkLength);
+  const truncated = offset + chunk.length < data.length;
+  return {
+    content: [
+      { type: "text" as const, text: `Arquivo binário ${p} (${mimeType}), ${data.length} bytes. ${truncated ? `Trecho ${offset}–${offset + chunk.length}; chame read_file novamente com outro offset para continuar.` : `Trecho ${offset}–${offset + chunk.length}.`}` },
+      { type: "resource" as const, resource: { uri: `file://${target}`, mimeType, blob: chunk.toString("base64") } },
+    ],
+  };
 });
 
 server.tool("write_file", "Cria ou substitui um arquivo dentro da pasta autorizada.", { path: z.string(), content: z.string() }, async ({ path: p, content }) => {
   const { target, boundary } = resolveAllowedPath(p);
   await verifyNoSymlinkEscape(target, boundary, true);
+  const snapshot = await createSnapshot("write_file", [target], p);
   await mkdir(path.dirname(target), { recursive: true });
   await verifyNoSymlinkEscape(target, boundary, true);
   await writeFile(target, content, "utf8");
+  await audit({ type: "file_change", action: "write_file", path: target, snapshot_id: snapshot.id });
   return text(`Arquivo salvo: ${p} (${Buffer.byteLength(content)} bytes)`);
+});
+
+server.tool("write_binary_file", "Decodifica Base64 e cria ou substitui um arquivo binário dentro da pasta autorizada.", {
+  path: z.string(), content_base64: z.string(),
+}, async ({ path: p, content_base64 }) => {
+  const data = Buffer.from(content_base64, "base64");
+  if (data.toString("base64") !== content_base64) throw new Error("content_base64 precisa conter Base64 padrão válido, sem prefixo data URI.");
+  if (data.length > maxBinaryWriteBytes) throw new Error(`Arquivo binário excede o limite de ${maxBinaryWriteBytes} bytes.`);
+  const { target, boundary } = resolveAllowedPath(p);
+  await verifyNoSymlinkEscape(target, boundary, true);
+  const snapshot = await createSnapshot("write_binary_file", [target], p);
+  await mkdir(path.dirname(target), { recursive: true });
+  await verifyNoSymlinkEscape(target, boundary, true);
+  await writeFile(target, data);
+  await audit({ type: "file_change", action: "write_binary_file", path: target, bytes: data.length, snapshot_id: snapshot.id });
+  return text(`Arquivo binário salvo: ${p} (${data.length} bytes)`);
 });
 
 server.tool("edit_block", "Substitui uma ocorrência exata de texto em um arquivo. Falha se o trecho não for único.", {
@@ -136,14 +296,18 @@ server.tool("edit_block", "Substitui uma ocorrência exata de texto em um arquiv
   const first = content.indexOf(old_text);
   if (first < 0) throw new Error("Trecho original não encontrado.");
   if (content.indexOf(old_text, first + old_text.length) >= 0) throw new Error("Trecho aparece mais de uma vez; forneça um bloco único.");
+  const snapshot = await createSnapshot("edit_block", [target], p);
   await writeFile(target, content.slice(0, first) + new_text + content.slice(first + old_text.length), "utf8");
+  await audit({ type: "file_change", action: "edit_block", path: target, snapshot_id: snapshot.id });
   return text(`Arquivo atualizado: ${p}`);
 });
 
 server.tool("create_directory", "Cria diretório dentro da pasta autorizada.", { path: z.string() }, async ({ path: p }) => {
   const { target, boundary } = resolveAllowedPath(p);
   await verifyNoSymlinkEscape(target, boundary, true);
+  const snapshot = await createSnapshot("create_directory", [target], p);
   await mkdir(target, { recursive: true });
+  await audit({ type: "file_change", action: "create_directory", path: target, snapshot_id: snapshot.id });
   return text(`Diretório criado: ${p}`);
 });
 
@@ -152,8 +316,10 @@ server.tool("move_file", "Move ou renomeia um arquivo/diretório dentro da pasta
   const { target: to, boundary: destinationBoundary } = resolveAllowedPath(destination);
   await verifyNoSymlinkEscape(from, sourceBoundary);
   await verifyNoSymlinkEscape(to, destinationBoundary, true);
+  const snapshot = await createSnapshot("move_file", [from, to], `${source} → ${destination}`);
   await mkdir(path.dirname(to), { recursive: true });
   await rename(from, to);
+  await audit({ type: "file_change", action: "move_file", source: from, destination: to, snapshot_id: snapshot.id });
   return text(`Movido: ${source} → ${destination}`);
 });
 
@@ -163,9 +329,32 @@ server.tool("delete_file", "Remove um arquivo ou diretório da pasta autorizada.
   const { target, boundary } = resolveAllowedPath(p);
   if (target === boundary || target === path.parse(target).root) throw new Error("A raiz de uma pasta permitida não pode ser removida.");
   await verifyNoSymlinkEscape(target, boundary);
+  const snapshot = await createSnapshot("delete_file", [target], p);
   await rm(target, { recursive, force: false });
+  await audit({ type: "file_change", action: "delete_file", path: target, recursive, snapshot_id: snapshot.id });
   return text(`Removido: ${p}`);
 });
+
+server.tool("create_snapshot", "Cria um snapshot restaurável dos caminhos autorizados, incluindo arquivos e diretórios.", {
+  paths: z.array(z.string().min(1)).min(1).max(50), description: z.string().max(500).default(""),
+}, async ({ paths, description }) => {
+  const targets = paths.map((item) => resolveAllowedPath(item));
+  for (const { target, boundary } of targets) await verifyNoSymlinkEscape(target, boundary);
+  return text(await createSnapshot("manual", targets.map(({ target }) => target), description));
+});
+
+server.tool("list_history", "Lista os comandos, snapshots, alterações e restaurações registrados.", {
+  limit: z.number().int().min(1).max(500).default(100),
+}, async ({ limit }) => {
+  let lines: string[] = [];
+  try { lines = (await readFile(auditLogPath, "utf8")).trim().split("\n").filter(Boolean); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  return text(lines.slice(-limit).reverse().map((line) => JSON.parse(line) as unknown));
+});
+
+server.tool("restore_snapshot", "Restaura os caminhos de um snapshot e salva o estado atual para permitir desfazer a restauração.", {
+  snapshot_id: z.string().min(1),
+}, async ({ snapshot_id }) => text(await restoreSnapshot(snapshot_id)));
 
 server.tool("get_file_info", "Retorna tipo, tamanho e datas de um arquivo/diretório.", { path: z.string() }, async ({ path: p }) => {
   const { target, boundary } = resolveAllowedPath(p);
@@ -193,26 +382,31 @@ server.tool("search_files", "Busca nomes de arquivos por substring dentro da pas
 });
 
 if (processToolsEnabled) {
-  server.tool("start_process", "Executa um processo conforme ACCESS_MODE. No modo restrito, command deve ser um nome definido em ACCESS_POLICY_FILE.", {
-    command: z.string().min(1), cwd: z.string().default("."),
-  }, async ({ command, cwd }) => {
+  server.tool("start_process", "Executa um processo conforme ACCESS_MODE. No modo restrito, command deve ser um nome definido em ACCESS_POLICY_FILE; args só são aceitos quando allowArgs=true para esse comando.", {
+    command: z.string().min(1), args: z.array(z.string()).default([]), cwd: z.string().default("."),
+  }, async ({ command, args, cwd }) => {
     const { target: workingDirectory, boundary } = resolveAllowedPath(cwd);
     await verifyNoSymlinkEscape(workingDirectory, boundary);
     const configuredCommand = accessMode === "restricted" ? accessPolicy.commands?.[command] : undefined;
     if (accessMode === "restricted" && !configuredCommand) {
       throw new Error(`Comando não permitido no modo restrito: ${command}`);
     }
+    if (accessMode === "restricted" && args.length && !configuredCommand?.allowArgs) {
+      throw new Error(`Argumentos não permitidos para o comando restrito: ${command}`);
+    }
     const id = randomUUID();
+    const safeArgs = args.map((arg, index) => index > 0 && /^--?(?:token|password|passwd|secret|api[_-]?key|authorization)$/i.test(args[index - 1]) ? "[REDACTED]" : redactSecret(arg));
+    await audit({ type: "command", process_id: id, command: redactSecret(command), args: safeArgs, cwd: workingDirectory, elevated: false });
     const child = configuredCommand
-      ? spawn(configuredCommand.executable, configuredCommand.args ?? [], { cwd: workingDirectory, shell: false, windowsHide: true, env: process.env })
+      ? spawn(configuredCommand.executable, [...(configuredCommand.args ?? []), ...(configuredCommand.allowArgs ? args : [])], { cwd: workingDirectory, shell: false, windowsHide: true, env: process.env })
       : spawn(command, { cwd: workingDirectory, shell: true, windowsHide: true, env: process.env });
     const record = { child, output: "", done: false, exitCode: null as number | null };
     processes.set(id, record);
     const append = (chunk: Buffer) => { record.output = (record.output + chunk.toString("utf8")).slice(-maxOutput); };
     child.stdout?.on("data", append);
     child.stderr?.on("data", append);
-    child.on("error", (error) => { append(Buffer.from(error.message)); record.done = true; });
-    child.on("close", (code) => { record.done = true; record.exitCode = code; });
+    child.on("error", (error) => { append(Buffer.from(error.message)); record.done = true; void audit({ type: "command_error", process_id: id, error: redactSecret(error.message) }).catch(console.error); });
+    child.on("close", (code) => { record.done = true; record.exitCode = code; void audit({ type: "command_exit", process_id: id, exit_code: code }).catch(console.error); });
     return text({ process_id: id, pid: child.pid, command });
   });
 
@@ -237,16 +431,66 @@ if (processToolsEnabled) {
     const record = processes.get(process_id);
     if (!record) throw new Error("process_id desconhecido.");
     record.child.kill("SIGTERM");
+    await audit({ type: "command_kill", process_id });
     return text(`Sinal de encerramento enviado para ${process_id}`);
+  });
+}
+
+if (dockerToolsEnabled) {
+  const composeDirectory = path.resolve(process.env.DOCKER_COMPOSE_PROJECT_DIR ?? "/project");
+  const composeFile = path.resolve(process.env.DOCKER_COMPOSE_FILE ?? path.join(composeDirectory, "docker-compose.yml"));
+  const composeOverride = process.env.DOCKER_COMPOSE_OVERRIDE_FILE;
+  const projectName = process.env.DOCKER_COMPOSE_PROJECT_NAME;
+  if (projectName && !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(projectName)) throw new Error("DOCKER_COMPOSE_PROJECT_NAME contém caracteres inválidos.");
+  const composePrefix = ["compose", "--project-directory", composeDirectory, ...(projectName ? ["--project-name", projectName] : []), "-f", composeFile, ...(composeOverride ? ["-f", path.resolve(composeOverride)] : [])];
+  async function runDocker(args: string[]): Promise<string> {
+    if (!process.env.DOCKER_HOST && process.platform !== "win32") {
+      try { await stat(process.env.DOCKER_SOCKET ?? "/var/run/docker.sock"); }
+      catch { throw new Error("Socket Docker indisponível. Ative docker-compose.docker-control.yml e monte /var/run/docker.sock."); }
+    }
+    return await new Promise((resolve, reject) => {
+      const child = spawn("docker", args, { cwd: composeDirectory, shell: false, windowsHide: true, env: process.env });
+      let output = "";
+      let settled = false;
+      const timer = setTimeout(() => { child.kill("SIGTERM"); if (!settled) { settled = true; reject(new Error("Operação Docker excedeu o limite de 120 segundos.")); } }, 120_000);
+      const append = (chunk: Buffer) => { output = (output + chunk.toString("utf8")).slice(-maxOutput); };
+      child.stdout?.on("data", append);
+      child.stderr?.on("data", append);
+      child.on("error", (error) => { clearTimeout(timer); if (!settled) { settled = true; reject(new Error(`Falha ao iniciar Docker CLI: ${error.message}`)); } });
+      child.on("close", (code) => { clearTimeout(timer); if (settled) return; settled = true; if (code === 0) resolve(output); else reject(new Error(`Docker CLI terminou com código ${code}: ${output}`)); });
+    });
+  }
+  server.tool("docker_compose", "Consulta e controla os serviços do projeto Compose configurado. O socket do Docker precisa estar montado.", {
+    action: z.enum(["status", "logs", "start", "stop", "restart", "rebuild"]),
+    services: z.array(z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/)).max(20).default([]),
+    tail: z.number().int().min(1).max(1000).default(100),
+  }, async ({ action, services, tail }) => {
+    let args: string[];
+    switch (action) {
+      case "status": args = [...composePrefix, "ps", ...services]; break;
+      case "logs": args = [...composePrefix, "logs", "--tail", String(tail), ...services]; break;
+      case "start": args = [...composePrefix, "up", "-d", ...services]; break;
+      case "stop": args = [...composePrefix, "stop", ...services]; break;
+      case "restart": args = [...composePrefix, "restart", ...services]; break;
+      case "rebuild": args = [...composePrefix, "up", "-d", "--build", "--force-recreate", ...services]; break;
+    }
+    try {
+      const output = await runDocker(args);
+      await audit({ type: "docker_compose", action, services, result: "success" });
+      return text(output);
+    } catch (error) {
+      await audit({ type: "docker_compose", action, services, result: "error", error: redactSecret((error as Error).message) });
+      throw error;
+    }
   });
 }
 return server;
 }
 
 const app = express();
-app.use(express.json({ limit: "2mb" }));
+app.use(express.json({ limit: "140mb" }));
 app.use(express.static(path.resolve("./public")));
-app.get("/health", (_req, res) => res.json({ status: "ok", name: "desktop-commander-local", access_mode: accessMode, process_tools: processToolsEnabled }));
+app.get("/health", (_req, res) => res.json({ status: "ok", name: "desktop-commander-local", access_mode: accessMode, process_tools: processToolsEnabled, docker_tools: dockerToolsEnabled }));
 app.all("/mcp", async (req, res) => {
   if (token) {
     const authorization = req.header("authorization") ?? "";
@@ -255,7 +499,7 @@ app.all("/mcp", async (req, res) => {
       return;
     }
   }
-  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, keepAliveMs: 1_000 });
   const requestServer = createMcpServer();
   try { await requestServer.connect(transport); await transport.handleRequest(req, res, req.body); }
   catch (error) { console.error("MCP request failed", error); if (!res.headersSent) res.status(500).json({ error: "MCP request failed" }); }
@@ -263,4 +507,4 @@ app.all("/mcp", async (req, res) => {
 
 const port = Number(process.env.PORT ?? 3333);
 const host = process.env.HOST ?? "127.0.0.1";
-app.listen(port, host, () => console.log(`Desktop Commander MCP ativo em http://${host}:${port}/mcp (mode: ${accessMode}, root: ${workspaceRoot})`));
+app.listen(port, host, () => console.log(`Desktop Commander MCP ativo em http://${host}:${port}/mcp (mode: ${accessMode}, root: ${workspaceRoot}, process tools: ${processToolsEnabled}, Docker tools: ${dockerToolsEnabled})`));

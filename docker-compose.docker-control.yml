@@ -1,0 +1,16 @@
+services:
+  mcp:
+    environment:
+      ENABLE_DOCKER_TOOLS: "true"
+      PROJECT_DIR: ${PROJECT_DIR:?Set PROJECT_DIR to the host project directory}
+      DOCKER_SOCKET_GID: ${DOCKER_SOCKET_GID:-998}
+      DOCKER_COMPOSE_PROJECT_DIR: ${PROJECT_DIR:?Set PROJECT_DIR to the host project directory}
+      DOCKER_COMPOSE_FILE: ${PROJECT_DIR:?Set PROJECT_DIR to the host project directory}/docker-compose.yml
+      DOCKER_COMPOSE_OVERRIDE_FILE: ${PROJECT_DIR:?Set PROJECT_DIR to the host project directory}/docker-compose.docker-control.yml
+      DOCKER_COMPOSE_PROJECT_NAME: ${COMPOSE_PROJECT_NAME:-desktop-commander-clone}
+      DOCKER_SOCKET: /var/run/docker.sock
+    group_add:
+      - "${DOCKER_SOCKET_GID:-998}"
+    volumes:
+      - "${PROJECT_DIR:?Set PROJECT_DIR to the host project directory}:${PROJECT_DIR:?Set PROJECT_DIR to the host project directory}:ro"
+      - /var/run/docker.sock:/var/run/docker.sock

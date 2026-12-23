@@ -2,6 +2,7 @@ services:
   mcp:
     build: .
     restart: unless-stopped
+    runtime: nvidia
     gpus: all
     environment:
       HOST: 0.0.0.0
@@ -10,11 +11,22 @@ services:
       ACCESS_MODE: ${ACCESS_MODE:-restricted}
       ACCESS_POLICY_FILE: /app/access-policy.json
       ENABLE_PROCESS_TOOLS: ${ENABLE_PROCESS_TOOLS:-false}
+      ENABLE_DOCKER_TOOLS: ${ENABLE_DOCKER_TOOLS:-false}
+      COMMANDER_STATE_DIR: /var/lib/commander
+      SNAPSHOT_MAX_BYTES: ${SNAPSHOT_MAX_BYTES:-25000000}
+      SNAPSHOT_RETENTION: ${SNAPSHOT_RETENTION:-100}
       NVIDIA_VISIBLE_DEVICES: all
       NVIDIA_DRIVER_CAPABILITIES: all
     volumes:
       - ./workspace:/workspace
+      - commander-home:/home/node
+      - commander-venv:/opt/venv
+      - commander-state:/var/lib/commander
       - ./access-policy.json:/app/access-policy.json:ro
+      - type: bind
+        source: ${BLENDER_INSTALL_DIR:-/mnt/46d6d246-1a5f-4388-b273-2ace8e54f409/blender/blender-5.2.2-linux-x64}
+        target: /opt/blender
+        read_only: true
       - type: bind
         source: ${NVIDIA_ICD_PATH:-/usr/share/vulkan/icd.d/nvidia_icd.json}
         target: /usr/share/vulkan/icd.d/nvidia_icd.json
@@ -37,3 +49,8 @@ services:
       TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?Defina CLOUDFLARE_TUNNEL_TOKEN no arquivo .env}
     depends_on:
       - mcp
+
+volumes:
+  commander-home:
+  commander-venv:
+  commander-state:

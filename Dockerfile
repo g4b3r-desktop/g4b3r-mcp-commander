@@ -1,5 +1,8 @@
 FROM node:24-trixie-slim
 
+ARG DOCKER_CLI_VERSION=27.5.1
+ARG DOCKER_COMPOSE_VERSION=2.32.4
+
 ENV DEBIAN_FRONTEND=noninteractive \
     DISPLAY=:99 \
     HOME=/home/node
@@ -41,12 +44,15 @@ RUN apt-get update \
         libxss-dev \
         libxtst-dev \
         mesa-vulkan-drivers \
+        mousepad \
         ninja-build \
         novnc \
+        nvtop \
         openssh-client \
         pkg-config \
         python3-mpv \
         python3-pyside6.qtwidgets \
+        python3-venv \
         ripgrep \
         scrot \
         vulkan-tools \
@@ -54,6 +60,7 @@ RUN apt-get update \
         websockify \
         x11vnc \
         xauth \
+        x11-utils \
         xterm \
         ffmpeg \
         xfce4 \
@@ -61,6 +68,31 @@ RUN apt-get update \
         xfonts-base \
         xvfb \
     && rm -rf /var/lib/apt/lists/*
+
+RUN set -eux; \
+    case "$(dpkg --print-architecture)" in amd64) docker_arch=x86_64; compose_arch=x86_64 ;; arm64) docker_arch=aarch64; compose_arch=aarch64 ;; *) echo "Arquitetura sem Docker CLI: $(dpkg --print-architecture)" >&2; exit 1 ;; esac; \
+    curl -fsSL "https://download.docker.com/linux/static/stable/${docker_arch}/docker-${DOCKER_CLI_VERSION}.tgz" | tar -xz -C /tmp; \
+    install -m 0755 /tmp/docker/docker /usr/local/bin/docker; \
+    install -d -m 0755 /usr/local/lib/docker/cli-plugins; \
+    curl -fsSL "https://github.com/docker/compose/releases/download/v${DOCKER_COMPOSE_VERSION}/docker-compose-linux-${compose_arch}" -o /usr/local/lib/docker/cli-plugins/docker-compose; \
+    chmod 0755 /usr/local/lib/docker/cli-plugins/docker-compose; \
+    rm -rf /tmp/docker
+
+RUN python3 -m venv /opt/venv \
+    && /opt/venv/bin/python -m pip install --no-cache-dir --upgrade pip \
+    && /opt/venv/bin/python -m pip install --no-cache-dir \
+        fastapi \
+        gymnasium \
+        stable-baselines3 \
+        torch \
+        websockets
+
+COPY requirements-acceptance.txt /tmp/requirements-acceptance.txt
+RUN /opt/venv/bin/python -m pip install --no-cache-dir -r /tmp/requirements-acceptance.txt
+
+ENV PATH="/opt/venv/bin:${PATH}"
+ENV NPM_CONFIG_PREFIX="/home/node/.npm-global" \
+    PATH="/home/node/.npm-global/bin:/opt/venv/bin:${PATH}"
 
 RUN install -d -m 0755 /usr/share/vulkan/icd.d /usr/share/glvnd/egl_vendor.d \
     && touch \
@@ -75,7 +107,8 @@ RUN npm ci
 COPY --chown=node:node tsconfig.json access-policy.json ./
 COPY --chown=node:node src ./src
 COPY --chown=node:node public ./public
-RUN install -d -m 0755 -o node -g node /workspace
+RUN chown -R node:node /opt/venv \
+    && install -d -m 0755 -o node -g node /workspace /var/lib/commander /home/node/.npm-global
 COPY docker/start-desktop.sh /usr/local/bin/start-desktop
 RUN chmod 0755 /usr/local/bin/start-desktop
 

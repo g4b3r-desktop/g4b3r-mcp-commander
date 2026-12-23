@@ -8,6 +8,18 @@
     "npm test": {
       "executable": "npm",
       "args": ["test"]
+    },
+    "npm": {
+      "executable": "npm",
+      "allowArgs": true
+    },
+    "pip": {
+      "executable": "/opt/venv/bin/pip",
+      "allowArgs": true
+    },
+    "blender": {
+      "executable": "/opt/blender/blender",
+      "allowArgs": true
     }
   }
 }

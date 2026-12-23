@@ -1,0 +1,55 @@
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${ACCEPTANCE_POSTGRES_DB:-acceptance}
+      POSTGRES_USER: ${ACCEPTANCE_POSTGRES_USER:-acceptance}
+      POSTGRES_PASSWORD: ${ACCEPTANCE_POSTGRES_PASSWORD:?Defina ACCEPTANCE_POSTGRES_PASSWORD no .env}
+    volumes:
+      - acceptance_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  acceptance-client:
+    build:
+      context: .
+      dockerfile: docker/acceptance.Dockerfile
+    environment:
+      PGHOST: postgres
+      PGPORT: 5432
+      PGDATABASE: ${ACCEPTANCE_POSTGRES_DB:-acceptance}
+      PGUSER: ${ACCEPTANCE_POSTGRES_USER:-acceptance}
+      PGPASSWORD: ${ACCEPTANCE_POSTGRES_PASSWORD:?Defina ACCEPTANCE_POSTGRES_PASSWORD no .env}
+      REDIS_URL: redis://redis:6379/0
+      CHECKPOINTS_DIR: /checkpoints
+    volumes:
+      - checkpoints_rwx:/checkpoints
+      - .:/workspace
+    working_dir: /workspace
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  acceptance_pgdata:
+  checkpoints_rwx:
+    driver: local
+    driver_opts:
+      type: nfs
+      o: addr=${CHECKPOINTS_NFS_SERVER:?Defina CHECKPOINTS_NFS_SERVER no .env},nfsvers=4.1,rw
+      device: :${CHECKPOINTS_NFS_EXPORT:?Defina CHECKPOINTS_NFS_EXPORT no .env}

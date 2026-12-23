@@ -1,0 +1,15 @@
+services:
+  mcp:
+    environment:
+      DISPLAY: ${DISPLAY:?Defina DISPLAY no host, por exemplo :0}
+      HOST_DISPLAY: "true"
+      XAUTHORITY: /tmp/.Xauthority
+    volumes:
+      - type: bind
+        source: /tmp/.X11-unix
+        target: /tmp/.X11-unix
+        read_only: false
+      - type: bind
+        source: ${XAUTHORITY:-${HOME}/.Xauthority}
+        target: /tmp/.Xauthority
+        read_only: true
