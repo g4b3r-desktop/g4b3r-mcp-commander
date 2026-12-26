@@ -1,0 +1,4 @@
+./build-dlss/bin/FuturaGameEngine --mini-game
+
+
+FUTURA_FRAME_PROFILING=1 ./build-dlss/bin/FuturaGameEngine --mini-game

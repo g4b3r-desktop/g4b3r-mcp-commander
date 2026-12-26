@@ -73,7 +73,7 @@ function toolText(result) {
   return result.content?.[0]?.text ?? "";
 }
 
-async function startIsolatedServer({ workspace, mode, processEnabled, policy, tokenValue = "" }) {
+async function startIsolatedServer({ workspace, mode, processEnabled, policy, tokenValue = "", extraEnv = {} }) {
   const policyPath = path.join(path.dirname(workspace), "policy.json");
   const port = await getFreePort();
   const url = `http://127.0.0.1:${port}`;
@@ -89,6 +89,7 @@ async function startIsolatedServer({ workspace, mode, processEnabled, policy, to
       ACCESS_MODE: mode,
       ACCESS_POLICY_FILE: policyPath,
       ENABLE_PROCESS_TOOLS: String(processEnabled),
+      ...extraEnv,
     },
     stdio: "ignore",
   });
@@ -213,16 +214,69 @@ describe("servidor MCP", () => {
     assert.equal(response.status, 200);
     const names = result.result.tools.map((tool) => tool.name);
     assert.deepEqual(names.sort(), [
+      "begin_binary_write",
+      "cancel_binary_write",
+      "capture_screenshot",
       "create_directory",
+      "create_snapshot",
       "delete_file",
       "edit_block",
       "get_file_info",
       "list_directory",
+      "list_history",
       "move_file",
       "read_file",
+      "restore_snapshot",
+      "search_file_contents",
       "search_files",
+      "write_binary_chunk",
+      "write_binary_file",
       "write_file",
     ]);
+  });
+
+  it("traz a janela escolhida para frente e retorna somente sua captura", async () => {
+    const temporaryRoot = await mkdtemp(path.join(os.tmpdir(), "desktop-commander-screenshot-"));
+    const workspace = path.join(temporaryRoot, "workspace");
+    const bin = path.join(temporaryRoot, "bin");
+    const captureLog = path.join(temporaryRoot, "capture.log");
+    await mkdir(workspace);
+    await mkdir(bin);
+    await writeFile(path.join(bin, "wmctrl"), [
+      "#!/bin/sh",
+      'printf "wmctrl:%s\\n" "$*" >> "$CAPTURE_TEST_LOG"',
+      'if [ "$1" = "-l" ]; then printf "0x001  0 host Target app\\n0x002  0 host Covering app\\n"; fi',
+      "",
+    ].join("\n"), { mode: 0o755 });
+    await writeFile(path.join(bin, "scrot"), [
+      "#!/bin/sh",
+      'printf "scrot:%s\\n" "$*" >> "$CAPTURE_TEST_LOG"',
+      `printf '%s' 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a4D8AAAAASUVORK5CYII=' | base64 -d > "$2"`,
+      "",
+    ].join("\n"), { mode: 0o755 });
+    const isolated = await startIsolatedServer({
+      workspace,
+      mode: "restricted",
+      processEnabled: false,
+      policy: { allowedPaths: [workspace] },
+      extraEnv: {
+        PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`,
+        CAPTURE_TEST_LOG: captureLog,
+      },
+    });
+    try {
+      const result = await callTool("capture_screenshot", { window_title: "Target app" }, { url: isolated.url });
+      assert.equal(result.isError, undefined);
+      assert.equal(result.content[1].type, "image");
+      assert.equal(result.content[1].mimeType, "image/png");
+      assert.match(result.content[1].data, /^iVBOR/);
+      const commands = await readFile(captureLog, "utf8");
+      assert.match(commands, /wmctrl:-ia 0x001/);
+      assert.match(commands, /scrot:--focused .+\.png/);
+    } finally {
+      await stopIsolatedServer(isolated.process);
+      await rm(temporaryRoot, { recursive: true, force: true });
+    }
   });
 
   it("cria, lê, edita, busca, move e exclui arquivos", async () => {

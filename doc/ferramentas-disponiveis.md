@@ -4,6 +4,18 @@ Este servidor anuncia ferramentas MCP somente para o endpoint `/mcp`. A
 disponibilidade muda com `ACCESS_MODE`, `ENABLE_PROCESS_TOOLS` e `ENABLE_DOCKER_TOOLS`; use
 `tools/list` em um cliente MCP para confirmar o conjunto ativo.
 
+## Ferramentas de tela
+
+| Ferramenta | Parâmetros | Uso |
+|---|---|---|
+| `capture_screenshot` | `window_title` (opcional) | Captura a tela inteira ou uma janela cujo título contenha o texto informado. A janela selecionada é trazida para frente e a imagem PNG é retornada diretamente pelo MCP. |
+
+Use `window_title` para evitar que outra janela cobrindo o aplicativo apareça na captura. Se mais de uma janela corresponder, informe um trecho mais específico. A captura funciona no display X11 do container; não captura janelas de outro display ou host.
+
+```json
+{"name":"capture_screenshot","arguments":{"window_title":"Firefox"}}
+```
+
 ## Ferramentas de arquivos
 
 As ferramentas abaixo existem nos modos `restricted` e `full`.
@@ -14,12 +26,16 @@ As ferramentas abaixo existem nos modos `restricted` e `full`.
 | `read_file` | `path`; `offset` (inteiro, padrão `0`); `length` opcional | Lê texto ou um trecho binário. |
 | `write_file` | `path`; `content` | Cria um arquivo ou substitui o conteúdo existente. Cria diretórios pais. |
 | `write_binary_file` | `path`; `content_base64` | Decodifica Base64 padrão e grava os bytes de qualquer formato. Limite de 100 MB. Cria diretórios pais. |
+| `begin_binary_write` | `path`; `total_bytes` | Abre uma transferência binária em blocos; retorna ID, offset inicial e tamanho máximo de trecho. |
+| `write_binary_chunk` | `transfer_id`; `offset`; `content_base64` | Anexa um trecho Base64 de até 64.000 caracteres; grava o binário completo ao receber o último trecho. |
+| `cancel_binary_write` | `transfer_id` | Cancela a transferência e remove o arquivo temporário. |
 | `edit_block` | `path`; `old_text`; `new_text` | Substitui uma única ocorrência exata de texto. |
 | `create_directory` | `path` | Cria uma pasta e os diretórios pais necessários. |
 | `move_file` | `source`; `destination` | Move ou renomeia arquivos e diretórios. Cria diretórios pais. |
 | `delete_file` | `path`; `recursive` (booleano, padrão `false`) | Exclui um arquivo. Para excluir uma pasta, use `recursive: true`. |
 | `get_file_info` | `path` | Retorna tipo, tamanho, data de modificação e data de criação. |
 | `search_files` | `query`; `path` (padrão `.`); `max_results` (1–1000, padrão `200`) | Busca nomes que contenham `query`, recursivamente. |
+| `search_file_contents` | `query`; `path`; `extensions`; `exclude_dirs`; `case_sensitive`; limites de resultados e bytes | Busca texto literal em arquivos UTF-8, com contexto de linha e resumo de leitura. |
 | `create_snapshot` | `paths`; `description` (opcional) | Salva cópia restaurável dos caminhos antes de alterações maiores. |
 | `list_history` | `limit` (1–500, padrão `100`) | Lista comandos, snapshots, alterações e restaurações. |
 | `restore_snapshot` | `snapshot_id` | Restaura o snapshot, salvando o estado atual primeiro. |
@@ -50,6 +66,24 @@ Exemplos:
 
 `content_base64` deve conter apenas Base64 padrão, sem o prefixo `data:...;base64,`.
 O conteúdo é decodificado antes da gravação; o arquivo não recebe o texto Base64.
+
+Para clientes com limite menor por chamada, use a transferência em blocos:
+
+1. Chame `begin_binary_write` com o caminho e o tamanho original em bytes.
+2. Divida o Base64 original em trechos de até 64.000 caracteres, mantendo offsets em caracteres e cortes a cada 4 caracteres. Só o último trecho pode conter `=`.
+3. Chame `write_binary_chunk` em sequência, usando o `transfer_id` retornado e o `offset` esperado. A ferramenta valida e publica o arquivo quando recebe todos os caracteres.
+4. Se precisar parar, chame `cancel_binary_write` com o ID da transferência.
+
+Cada trecho é uma parte da mesma string Base64; não recodifique os trechos separadamente.
+
+Exemplo de busca no conteúdo:
+
+```json
+{"name":"search_file_contents","arguments":{"query":"TODO","path":"src","extensions":["ts","js"],"max_results":50}}
+```
+
+Por padrão, a busca ignora maiúsculas/minúsculas, pula `.git`, `node_modules` e `dist`,
+ignora arquivos binários e arquivos acima de 5 MB, e lê até 25 MB no total.
 
 ```json
 {"name":"edit_block","arguments":{"path":"README.md","old_text":"texto antigo","new_text":"texto novo"}}
@@ -113,7 +147,7 @@ Exemplo da política atual:
       "allowArgs": true
     },
     "pip": {
-      "executable": "/opt/venv/bin/pip",
+      "executable": "/workspace/.venv/bin/pip",
       "allowArgs": true
     },
     "blender": {

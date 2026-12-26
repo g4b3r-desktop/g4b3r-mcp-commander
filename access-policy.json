@@ -14,7 +14,7 @@
       "allowArgs": true
     },
     "pip": {
-      "executable": "/opt/venv/bin/pip",
+      "executable": "/workspace/.venv/bin/pip",
       "allowArgs": true
     },
     "blender": {

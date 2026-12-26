@@ -15,7 +15,7 @@ Exemplo:
 
 ```json
 "pip": {
-  "executable": "/opt/venv/bin/pip",
+  "executable": "/workspace/.venv/bin/pip",
   "allowArgs": true
 }
 ```
@@ -36,8 +36,8 @@ No modo restrito, `start_process` só aceita os nomes definidos em `commands`. N
 
 ## Ferramentas padrão do modo restrito
 
-- `list_directory`, `read_file`, `write_file`, `write_binary_file`, `edit_block`
-- `create_directory`, `move_file`, `delete_file`, `get_file_info`, `search_files`
+- `list_directory`, `read_file`, `write_file`, `write_binary_file`, `begin_binary_write`, `write_binary_chunk`, `cancel_binary_write`, `edit_block`
+- `create_directory`, `move_file`, `delete_file`, `get_file_info`, `search_files`, `search_file_contents`
 
 Esse é o conjunto anunciado com `ACCESS_MODE=restricted` e `ENABLE_PROCESS_TOOLS=false`. O servidor verifica links simbólicos para evitar saídas das pastas permitidas. `edit_block` exige que o trecho apareça uma única vez. `delete_file` remove diretórios somente quando `recursive=true`.
 
@@ -45,9 +45,17 @@ Esse é o conjunto anunciado com `ACCESS_MODE=restricted` e `ENABLE_PROCESS_TOOL
 
 `write_binary_file` recebe Base64 padrão, decodifica e grava bytes sem conversão de texto. Aceita qualquer formato de arquivo até 100 MB por chamada e cria snapshots e registros de auditoria como as demais ferramentas de escrita.
 
+Para clientes que não aceitam um argumento Base64 tão grande, `begin_binary_write`,
+`write_binary_chunk` e `cancel_binary_write` transferem o conteúdo em partes de até
+64.000 caracteres e só publicam o arquivo depois de validar a transferência completa.
+
+`search_file_contents` procura texto literal em arquivos UTF-8. Aceita filtro de extensões,
+diretórios ignorados, distinção entre maiúsculas/minúsculas e limites configuráveis de
+resultados e bytes lidos.
+
 Ao definir `ENABLE_PROCESS_TOOLS=true`, o servidor anuncia `start_process`, `read_process_output`, `list_processes` e `kill_process`.
 
-Comandos npm e pip também estão na política padrão. No modo restrito, use `start_process` com `command: "npm"` e `args` como `["install", "pacote"]`, ou `command: "pip"` e `args` como `["install", "pacote"]`. O npm instala dependências do projeto no workspace; o pip usa `/opt/venv`. O volume nomeado preserva o ambiente Python e os pacotes npm globais em `$HOME` após recriação do container.
+Comandos npm e pip também estão na política padrão. No modo restrito, use `start_process` com `command: "npm"` e `args` como `["install", "pacote"]`, ou `command: "pip"` e `args` como `["install", "pacote"]`. O npm instala dependências do projeto no workspace; o pip usa `/workspace/.venv`. Esse ambiente é criado na primeira inicialização e persiste na pasta `workspace/.venv` do host; os pacotes npm globais em `$HOME` continuam no volume nomeado.
 
 ## Histórico, snapshots e restauração
 

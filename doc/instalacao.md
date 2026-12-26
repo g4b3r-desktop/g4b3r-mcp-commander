@@ -35,7 +35,7 @@ No Linux, instale o comando `desktop-commander` em `~/.local/bin`:
 Depois, use o comando para controlar os containers deste projeto:
 
 ```bash
-desktop-commander start   # constrói e inicia em primeiro plano
+desktop-commander start   # inicia em primeiro plano; constrói a imagem se ela não existir
 desktop-commander start --host-display  # usa o monitor real do host
 desktop-commander start --docker-control  # libera a ferramenta MCP de Docker/Compose
 desktop-commander status
@@ -43,7 +43,7 @@ desktop-commander logs
 desktop-commander stop
 ```
 
-O comando `start` constrói o container e mantém os logs no terminal. Em hosts Linux, habilita o áudio automaticamente quando encontra o socket PulseAudio/PipeWire e o cookie nos caminhos padrão; exporte `PULSE_SOCKET` e `PULSE_COOKIE` para caminhos diferentes ou execute `AUDIO_ENABLED=false desktop-commander start` para desabilitar. Pressione `Ctrl+C` para encerrar. Antes de iniciar, configure o `.env` e o token do Cloudflare.
+O comando `start` reutiliza a imagem existente e mantém os logs no terminal; só constrói a imagem se ela ainda não existir. Para reconstruir a imagem e recriar os serviços, use `desktop-commander restart`. Em hosts Linux, o `start` habilita o áudio automaticamente quando encontra o socket PulseAudio/PipeWire e o cookie nos caminhos padrão; exporte `PULSE_SOCKET` e `PULSE_COOKIE` para caminhos diferentes ou execute `AUDIO_ENABLED=false desktop-commander start` para desabilitar. Pressione `Ctrl+C` para encerrar. Antes de iniciar, configure o `.env` e o token do Cloudflare.
 
 Se `~/.local/bin` não estiver no `PATH`, o instalador informa como corrigir isso.
 

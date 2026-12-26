@@ -22,6 +22,17 @@ const snapshotRetention = Number(process.env.SNAPSHOT_RETENTION ?? 100);
 const processes = new Map<string, { child: ChildProcess; output: string; done: boolean; exitCode: number | null }>();
 const maxOutput = 256_000;
 const maxBinaryWriteBytes = 100_000_000;
+const maxBinaryChunkCharacters = 64_000;
+const binaryTransfers = new Map<string, {
+  path: string;
+  target: string;
+  boundary: string;
+  totalBytes: number;
+  totalBase64Characters: number;
+  nextOffset: number;
+  temporaryPath: string;
+  snapshotId: string;
+}>();
 
 if (token && (token.length < 24 || token === "troque-por-um-token-longo")) {
   throw new Error("MCP_API_TOKEN, quando definido, precisa ter pelo menos 24 caracteres.");
@@ -222,8 +233,56 @@ function decodeUtf8(buffer: Buffer): string | undefined {
   catch { return undefined; }
 }
 
+function runDesktopCommand(command: string, args: string[]): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { shell: false, windowsHide: true, env: process.env });
+    let output = "";
+    let errorOutput = "";
+    const append = (current: string, chunk: Buffer) => (current + chunk.toString("utf8")).slice(-maxOutput);
+    child.stdout?.on("data", (chunk: Buffer) => { output = append(output, chunk); });
+    child.stderr?.on("data", (chunk: Buffer) => { errorOutput = append(errorOutput, chunk); });
+    child.on("error", (error) => reject(new Error(`Falha ao iniciar ${command}: ${error.message}`)));
+    child.on("close", (code) => {
+      if (code === 0) resolve(output);
+      else reject(new Error(`${command} terminou com código ${code}: ${errorOutput}`));
+    });
+  });
+}
+
 function createMcpServer(): McpServer {
 const server = new McpServer({ name: "desktop-commander-local", version: "0.1.0" });
+server.tool("capture_screenshot", "Captura a tela atual ou uma janela específica pelo título. A janela selecionada é trazida para frente antes da captura.", {
+  window_title: z.string().min(1).optional(),
+}, async ({ window_title }) => {
+  if (window_title) {
+    const stdout = await runDesktopCommand("wmctrl", ["-l"]);
+    const windows = stdout.split(/\r?\n/).flatMap((line) => {
+      const match = /^\s*(0x[0-9a-f]+)\s+\S+\s+\S+\s+(.*)$/i.exec(line);
+      return match ? [{ id: match[1], title: match[2] }] : [];
+    });
+    const query = window_title.toLocaleLowerCase();
+    const matches = windows.filter((window) => window.title.toLocaleLowerCase().includes(query));
+    if (matches.length === 0) throw new Error(`Nenhuma janela corresponde ao título "${window_title}".`);
+    if (matches.length > 1) throw new Error(`Mais de uma janela corresponde a "${window_title}": ${matches.map((window) => window.title).join(", ")}. Informe um título mais específico.`);
+    await runDesktopCommand("wmctrl", ["-ia", matches[0].id]);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  }
+
+  const screenshotPath = path.join(stateRoot, `screenshot-${randomUUID()}.png`);
+  try {
+    await runDesktopCommand("scrot", [...(window_title ? ["--focused"] : []), screenshotPath]);
+    const image = await readFile(screenshotPath);
+    if (image.length > 10_000_000) throw new Error("Captura maior que o limite de 10 MB para uma única resposta MCP.");
+    return {
+      content: [
+        { type: "text" as const, text: window_title ? `Captura da janela "${window_title}".` : "Captura da tela." },
+        { type: "image" as const, data: image.toString("base64"), mimeType: "image/png" },
+      ],
+    };
+  } finally {
+    await rm(screenshotPath, { force: true });
+  }
+});
 server.tool("list_directory", "Lista arquivos e diretórios dentro da pasta autorizada.", { path: z.string().default(".") }, async ({ path: p }) => {
   const { target, boundary } = resolveAllowedPath(p);
   await verifyNoSymlinkEscape(target, boundary);
@@ -285,6 +344,76 @@ server.tool("write_binary_file", "Decodifica Base64 e cria ou substitui um arqui
   await writeFile(target, data);
   await audit({ type: "file_change", action: "write_binary_file", path: target, bytes: data.length, snapshot_id: snapshot.id });
   return text(`Arquivo binário salvo: ${p} (${data.length} bytes)`);
+});
+
+server.tool("begin_binary_write", "Inicia uma gravação binária em blocos Base64 pequenos para clientes com limite de tamanho por chamada.", {
+  path: z.string(), total_bytes: z.number().int().min(1).max(maxBinaryWriteBytes),
+}, async ({ path: p, total_bytes }) => {
+  const { target, boundary } = resolveAllowedPath(p);
+  await verifyNoSymlinkEscape(target, boundary, true);
+  const snapshot = await createSnapshot("begin_binary_write", [target], p);
+  await mkdir(path.dirname(target), { recursive: true });
+  await verifyNoSymlinkEscape(target, boundary, true);
+  const transferId = randomUUID();
+  const temporaryPath = path.join(path.dirname(target), `.${path.basename(target)}.mcp-upload-${transferId}.b64tmp`);
+  await writeFile(temporaryPath, "", { encoding: "utf8", flag: "wx" });
+  const totalBase64Characters = 4 * Math.ceil(total_bytes / 3);
+  binaryTransfers.set(transferId, {
+    path: p, target, boundary, totalBytes: total_bytes, totalBase64Characters,
+    nextOffset: 0, temporaryPath, snapshotId: snapshot.id,
+  });
+  return text({ transfer_id: transferId, next_offset: 0, total_base64_characters: totalBase64Characters, max_chunk_characters: maxBinaryChunkCharacters });
+});
+
+server.tool("write_binary_chunk", "Anexa um trecho Base64 à transferência indicada; no último trecho valida e grava o arquivo binário completo.", {
+  transfer_id: z.string().uuid(),
+  offset: z.number().int().min(0).max(maxBinaryWriteBytes * 2),
+  content_base64: z.string().min(1).max(maxBinaryChunkCharacters),
+}, async ({ transfer_id, offset, content_base64 }) => {
+  const transfer = binaryTransfers.get(transfer_id);
+  if (!transfer) throw new Error("Transferência binária desconhecida ou já finalizada; inicie outra com begin_binary_write.");
+  if (offset !== transfer.nextOffset) throw new Error(`Offset incorreto; o próximo trecho deve começar em ${transfer.nextOffset}.`);
+  if (content_base64.length % 4 !== 0 && offset + content_base64.length !== transfer.totalBase64Characters) {
+    throw new Error("Trechos Base64 intermediários precisam terminar em um limite de 4 caracteres.");
+  }
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(content_base64) || (content_base64.includes("=") && offset + content_base64.length !== transfer.totalBase64Characters)) {
+    throw new Error("Trecho Base64 inválido; apenas o trecho final pode conter padding.");
+  }
+  const nextOffset = offset + content_base64.length;
+  if (nextOffset > transfer.totalBase64Characters) throw new Error("O trecho ultrapassa o tamanho Base64 esperado para o arquivo.");
+  await verifyNoSymlinkEscape(transfer.target, transfer.boundary, true);
+  await appendFile(transfer.temporaryPath, content_base64, "utf8");
+  transfer.nextOffset = nextOffset;
+  if (nextOffset < transfer.totalBase64Characters) {
+    return text({ transfer_id, received_base64_characters: nextOffset, total_base64_characters: transfer.totalBase64Characters, next_offset: nextOffset, complete: false });
+  }
+
+  const encoded = await readFile(transfer.temporaryPath, "utf8");
+  const data = Buffer.from(encoded, "base64");
+  if (data.toString("base64") !== encoded || data.length !== transfer.totalBytes) {
+    await rm(transfer.temporaryPath, { force: true });
+    binaryTransfers.delete(transfer_id);
+    throw new Error("Transferência Base64 inválida ou tamanho final diferente de total_bytes; inicie outra transferência.");
+  }
+  await verifyNoSymlinkEscape(transfer.target, transfer.boundary, true);
+  const binaryTemporaryPath = `${transfer.temporaryPath}.decoded`;
+  await writeFile(binaryTemporaryPath, data, { flag: "wx" });
+  await rename(binaryTemporaryPath, transfer.target);
+  await rm(transfer.temporaryPath, { force: true });
+  binaryTransfers.delete(transfer_id);
+  await audit({ type: "file_change", action: "write_binary_file_chunked", path: transfer.target, bytes: data.length, snapshot_id: transfer.snapshotId });
+  return text({ path: transfer.path, bytes: data.length, complete: true });
+});
+
+server.tool("cancel_binary_write", "Cancela uma transferência binária em blocos e remove seu arquivo temporário.", {
+  transfer_id: z.string().uuid(),
+}, async ({ transfer_id }) => {
+  const transfer = binaryTransfers.get(transfer_id);
+  if (!transfer) throw new Error("Transferência binária desconhecida ou já finalizada.");
+  await rm(transfer.temporaryPath, { force: true });
+  binaryTransfers.delete(transfer_id);
+  await audit({ type: "file_change_cancelled", action: "cancel_binary_write", path: transfer.target, snapshot_id: transfer.snapshotId });
+  return text(`Transferência cancelada para ${transfer.path}`);
 });
 
 server.tool("edit_block", "Substitui uma ocorrência exata de texto em um arquivo. Falha se o trecho não for único.", {
@@ -379,6 +508,66 @@ server.tool("search_files", "Busca nomes de arquivos por substring dentro da pas
   }
   await walk(base);
   return text(found);
+});
+
+server.tool("search_file_contents", "Busca texto literal em arquivos UTF-8 dentro da pasta autorizada, com filtros e limites de leitura.", {
+  query: z.string().min(1).max(1000),
+  path: z.string().default("."),
+  extensions: z.array(z.string().min(1).max(20)).max(100).default([]),
+  exclude_dirs: z.array(z.string().min(1).max(255)).max(100).default([".git", "node_modules", "dist"]),
+  case_sensitive: z.boolean().default(false),
+  max_results: z.number().int().min(1).max(500).default(100),
+  max_file_bytes: z.number().int().min(1).max(25_000_000).default(5_000_000),
+  max_bytes: z.number().int().min(1).max(100_000_000).default(25_000_000),
+}, async ({ query, path: start, extensions, exclude_dirs, case_sensitive, max_results, max_file_bytes, max_bytes }) => {
+  const { target: base, boundary } = resolveAllowedPath(start);
+  await verifyNoSymlinkEscape(base, boundary);
+  const baseInfo = await stat(base);
+  if (!baseInfo.isDirectory()) throw new Error("O caminho da busca precisa ser um diretório.");
+
+  const allowedExtensions = new Set(extensions.map((item) => item.replace(/^\./, "").toLowerCase()));
+  const excludedDirectories = new Set(exclude_dirs);
+  const needle = case_sensitive ? query : query.toLowerCase();
+  const matches: Array<{ path: string; line: number; preview: string }> = [];
+  let scannedFiles = 0;
+  let scannedBytes = 0;
+  let skippedBinary = 0;
+  let skippedLarge = 0;
+  let truncated = false;
+
+  async function walk(directory: string): Promise<void> {
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      if (matches.length >= max_results || scannedBytes >= max_bytes) { truncated = true; return; }
+      if (entry.isDirectory()) {
+        if (!excludedDirectories.has(entry.name)) await walk(path.join(directory, entry.name));
+        if (matches.length >= max_results || scannedBytes >= max_bytes) return;
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const full = path.join(directory, entry.name);
+      const extension = path.extname(entry.name).replace(/^\./, "").toLowerCase();
+      if (allowedExtensions.size && !allowedExtensions.has(extension)) continue;
+      const info = await stat(full);
+      if (info.size > max_file_bytes) { skippedLarge++; continue; }
+      if (scannedBytes + info.size > max_bytes) { truncated = true; return; }
+      const data = await readFile(full);
+      scannedBytes += data.length;
+      const contents = decodeUtf8(data);
+      if (contents === undefined) { skippedBinary++; continue; }
+      scannedFiles++;
+      const lines = contents.split(/\r?\n/);
+      for (let index = 0; index < lines.length; index++) {
+        const line = lines[index];
+        const haystack = case_sensitive ? line : line.toLowerCase();
+        if (!haystack.includes(needle)) continue;
+        matches.push({ path: path.relative(boundary, full), line: index + 1, preview: line.slice(0, 500) });
+        if (matches.length >= max_results) { truncated = true; return; }
+      }
+    }
+  }
+
+  await walk(base);
+  return text({ matches, scanned_files: scannedFiles, scanned_bytes: scannedBytes, skipped_binary: skippedBinary, skipped_large: skippedLarge, truncated });
 });
 
 if (processToolsEnabled) {
@@ -499,7 +688,7 @@ app.all("/mcp", async (req, res) => {
       return;
     }
   }
-  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, keepAliveMs: 1_000 });
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, keepAliveMs: 1_000, maxRequestBodySize: 140 * 1024 * 1024 });
   const requestServer = createMcpServer();
   try { await requestServer.connect(transport); await transport.handleRequest(req, res, req.body); }
   catch (error) { console.error("MCP request failed", error); if (!res.headersSent) res.status(500).json({ error: "MCP request failed" }); }

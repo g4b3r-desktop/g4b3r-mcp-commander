@@ -22,6 +22,7 @@ RUN apt-get update \
         binutils \
         build-essential \
         clang \
+        ccache \
         cmake \
         curl \
         dbus-x11 \
@@ -55,9 +56,11 @@ RUN apt-get update \
         python3-venv \
         ripgrep \
         scrot \
+        sccache \
         vulkan-tools \
         vulkan-validationlayers \
         websockify \
+        wmctrl \
         x11vnc \
         xauth \
         x11-utils \
@@ -78,21 +81,11 @@ RUN set -eux; \
     chmod 0755 /usr/local/lib/docker/cli-plugins/docker-compose; \
     rm -rf /tmp/docker
 
-RUN python3 -m venv /opt/venv \
-    && /opt/venv/bin/python -m pip install --no-cache-dir --upgrade pip \
-    && /opt/venv/bin/python -m pip install --no-cache-dir \
-        fastapi \
-        gymnasium \
-        stable-baselines3 \
-        torch \
-        websockets
+COPY requirements-runtime.txt requirements-acceptance.txt /app/
 
-COPY requirements-acceptance.txt /tmp/requirements-acceptance.txt
-RUN /opt/venv/bin/python -m pip install --no-cache-dir -r /tmp/requirements-acceptance.txt
-
-ENV PATH="/opt/venv/bin:${PATH}"
+ENV PATH="/workspace/.venv/bin:${PATH}"
 ENV NPM_CONFIG_PREFIX="/home/node/.npm-global" \
-    PATH="/home/node/.npm-global/bin:/opt/venv/bin:${PATH}"
+    PATH="/home/node/.npm-global/bin:/workspace/.venv/bin:${PATH}"
 
 RUN install -d -m 0755 /usr/share/vulkan/icd.d /usr/share/glvnd/egl_vendor.d \
     && touch \
@@ -107,8 +100,7 @@ RUN npm ci
 COPY --chown=node:node tsconfig.json access-policy.json ./
 COPY --chown=node:node src ./src
 COPY --chown=node:node public ./public
-RUN chown -R node:node /opt/venv \
-    && install -d -m 0755 -o node -g node /workspace /var/lib/commander /home/node/.npm-global
+RUN install -d -m 0755 -o node -g node /workspace /var/lib/commander /home/node/.npm-global
 COPY docker/start-desktop.sh /usr/local/bin/start-desktop
 RUN chmod 0755 /usr/local/bin/start-desktop
 

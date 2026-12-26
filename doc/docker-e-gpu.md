@@ -13,15 +13,15 @@ Antes de iniciar, adicione `CLOUDFLARE_TUNNEL_TOKEN=<token-do-tunel>` ao `.env`.
 
 A pasta local `workspace/` é montada em `/workspace` no container. Para encerrar, pressione `Ctrl+C` ou execute `docker compose down`.
 
-Os ambientes Python (`/opt/venv`), npm global (`/home/node`) e os snapshots/histórico (`/var/lib/commander`) usam volumes Docker nomeados e sobrevivem à recriação do container. O controle MCP do Compose é opcional; consulte [acesso e ferramentas](./acesso-e-ferramentas.md#controle-de-docker-compose) antes de usar `desktop-commander start --docker-control`.
+O ambiente Python é criado em `workspace/.venv` no host na primeira inicialização e permanece junto ao workspace quando o container é recriado. Os pacotes npm globais (`/home/node`) e os snapshots/histórico (`/var/lib/commander`) usam volumes Docker nomeados. O controle MCP do Compose é opcional; consulte [acesso e ferramentas](./acesso-e-ferramentas.md#controle-de-docker-compose) antes de usar `desktop-commander start --docker-control`.
 
 Não adicione o token real ao Git. Os valores `ACCESS_MODE` e `ENABLE_PROCESS_TOOLS` também podem ser definidos no `.env`.
 
-O container usa Debian 13 Trixie com Node.js 24 (`node:24-trixie-slim`) e inclui XFCE, Mousepad, Firefox, Git/GitHub CLI, Python/PySide6, FastAPI, Gymnasium, Stable-Baselines3, PyTorch e WebSockets, além de FFmpeg, ferramentas Vulkan, `nvtop`, ferramentas de compilação e bibliotecas gráficas. Os pacotes Python ficam no ambiente virtual `/opt/venv`; `python3` e `pip` já apontam para ele no container.
+O container usa Debian 13 Trixie com Node.js 24 (`node:24-trixie-slim`) e inclui XFCE, Mousepad, Firefox, Git/GitHub CLI, Python/PySide6, além de FFmpeg, ferramentas Vulkan, `nvtop`, ferramentas de compilação e bibliotecas gráficas. Na primeira inicialização, FastAPI, Gymnasium, Stable-Baselines3, PyTorch, WebSockets e as dependências de aceitação são instalados em `workspace/.venv`; `python` e `pip` usam esse ambiente no container. Alterações nos arquivos de requisitos atualizam o ambiente na próxima inicialização.
 
 A tela gráfica fica disponível apenas na própria máquina em `http://localhost:6081/vnc.html?autoconnect=true&resize=remote`. A porta `6081` é vinculada a `127.0.0.1` e não passa pelo túnel Cloudflare.
 
-O comando instalado `desktop-commander start` habilita automaticamente o áudio do host quando o socket PulseAudio/PipeWire e o cookie estão nos caminhos padrão. Exporte `PULSE_SOCKET` e `PULSE_COOKIE` no shell para caminhos diferentes. Para desabilitar esse encaminhamento, execute `AUDIO_ENABLED=false desktop-commander start`. Ao iniciar diretamente com `docker compose up`, use também `docker-compose.audio.yml` para aplicar o encaminhamento.
+O Compose disponibiliza `/dev/snd` no container por padrão para acesso direto aos dispositivos ALSA. A configuração adiciona o GID de áudio `29`; se o grupo que dá acesso aos dispositivos tiver outro GID no host, defina `AUDIO_GID`. O comando instalado `desktop-commander start` também habilita o áudio do host via PulseAudio/PipeWire quando o socket e o cookie estão nos caminhos padrão. Exporte `PULSE_SOCKET` e `PULSE_COOKIE` no shell para caminhos diferentes. Para desabilitar esse encaminhamento, execute `AUDIO_ENABLED=false desktop-commander start`. Ao iniciar diretamente com `docker compose up`, use também `docker-compose.audio.yml` para encaminhar o socket PulseAudio/PipeWire.
 
 ## Display gráfico do host
 
@@ -47,7 +47,7 @@ docker compose up --build
 
 ## Áudio do host
 
-Em hosts Linux com PulseAudio ou PipeWire compatível com PulseAudio, o comando `desktop-commander start` detecta automaticamente os caminhos padrão e habilita o áudio. Para caminhos personalizados, exporte `PULSE_SOCKET` e `PULSE_COOKIE` no shell. Também é possível aplicar a configuração manualmente:
+Em hosts Linux, `/dev/snd` é montado no container pelo Compose. Se necessário, ajuste `AUDIO_GID` para o GID do grupo que tem acesso aos dispositivos no host. Para aplicações que usam PulseAudio ou PipeWire compatível com PulseAudio, o comando `desktop-commander start` detecta automaticamente os caminhos padrão e habilita o socket. Para caminhos personalizados, exporte `PULSE_SOCKET` e `PULSE_COOKIE` no shell. Também é possível aplicar a configuração manualmente:
 
 ```bash
 export PULSE_SOCKET="${XDG_RUNTIME_DIR}/pulse/native"

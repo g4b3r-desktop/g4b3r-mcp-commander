@@ -3,6 +3,23 @@ set -eu
 
 export DISPLAY=${DISPLAY:-:99}
 
+venv_dir=/workspace/.venv
+requirements_hash=$(sha256sum /app/requirements-runtime.txt /app/requirements-acceptance.txt | sha256sum | cut -d' ' -f1)
+
+if [ ! -x "$venv_dir/bin/python" ]; then
+  python3 -m venv "$venv_dir"
+fi
+
+if [ ! -f "$venv_dir/.requirements.sha256" ] || [ "$(cat "$venv_dir/.requirements.sha256")" != "$requirements_hash" ]; then
+  "$venv_dir/bin/python" -m pip install --no-cache-dir --upgrade \
+    -r /app/requirements-runtime.txt \
+    -r /app/requirements-acceptance.txt
+  printf '%s\n' "$requirements_hash" > "$venv_dir/.requirements.sha256"
+fi
+
+export VIRTUAL_ENV="$venv_dir"
+export PATH="$venv_dir/bin:$PATH"
+
 if [ "${CHECK_ACCEPTANCE_DEPENDENCIES:-false}" = "true" ]; then
   : "${PGHOST:?Defina PGHOST para verificar PostgreSQL}"
   : "${PGDATABASE:?Defina PGDATABASE para verificar PostgreSQL}"

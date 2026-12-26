@@ -91,7 +91,7 @@ fi
 
 case "$action" in
   start)
-    docker compose "${compose_files[@]}" up --build
+    docker compose "${compose_files[@]}" up
     ;;
   stop)
     docker compose "${compose_files[@]}" down
