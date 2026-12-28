@@ -11,16 +11,38 @@ fi
 
 host_display=false
 docker_control=false
+assume_yes=false
 for option in "$@"; do
   case "$option" in
     --host-display) host_display=true ;;
     --docker-control) docker_control=true ;;
+    --yes|-y) assume_yes=true ;;
     *)
-      echo "Uso: desktop-commander [start|restart] [--host-display] [--docker-control] | [stop|status|logs] [--docker-control]" >&2
+      echo "Uso: desktop-commander [start|restart] [--host-display] [--docker-control] [--yes] | [stop|status|logs] [--docker-control]" >&2
       exit 2
       ;;
   esac
 done
+
+if [[ "$action" == "start" || "$action" == "restart" ]]; then
+  if [[ "$assume_yes" != true ]]; then
+    if [[ ! -t 0 ]]; then
+      echo "Inicialização cancelada: nenhuma confirmação interativa foi fornecida." >&2
+      exit 1
+    fi
+
+    echo -n "Você quer iniciar este MCP? [s/N] "
+    read -r confirmation
+    case "${confirmation,,}" in
+      s|sim|y|yes)
+        ;;
+      *)
+        echo "Inicialização cancelada."
+        exit 0
+        ;;
+    esac
+  fi
+fi
 
 if [[ "$host_display" == true && "$action" != "start" && "$action" != "restart" ]]; then
   echo "Erro: --host-display só pode ser usado com start ou restart." >&2
@@ -106,7 +128,7 @@ case "$action" in
     docker compose "${compose_files[@]}" logs --follow
     ;;
   *)
-    echo "Uso: desktop-commander [start|restart] [--host-display] [--docker-control] | [stop|status|logs] [--docker-control]" >&2
+    echo "Uso: desktop-commander [start|restart] [--host-display] [--docker-control] [--yes] | [stop|status|logs] [--docker-control]" >&2
     exit 2
     ;;
 esac

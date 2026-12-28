@@ -7,9 +7,12 @@ import express from "express";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
+import { createOAuthConfig, createOAuthVerifier, oauthChallenge, protectedResourceMetadata } from "./oauth.js";
 
 const root = path.resolve(process.env.WORKSPACE_ROOT ?? "./workspace");
 const token = process.env.MCP_API_TOKEN;
+const oauthConfig = createOAuthConfig(process.env);
+const verifyOAuthToken = oauthConfig ? createOAuthVerifier(oauthConfig) : undefined;
 const processToolsEnabled = process.env.ENABLE_PROCESS_TOOLS === "true";
 const dockerToolsEnabled = process.env.ENABLE_DOCKER_TOOLS === "true";
 const accessMode = process.env.ACCESS_MODE ?? "restricted";
@@ -20,6 +23,10 @@ const auditLogPath = path.join(stateRoot, "audit.jsonl");
 const snapshotMaxBytes = Number(process.env.SNAPSHOT_MAX_BYTES ?? 25_000_000);
 const snapshotRetention = Number(process.env.SNAPSHOT_RETENTION ?? 100);
 const processes = new Map<string, { child: ChildProcess; output: string; done: boolean; exitCode: number | null }>();
+type VncSession = { id: string; slot: 0 | 1; display: string; port: number; home: string; children: ChildProcess[] };
+const vncSessions = new Map<string, VncSession>();
+let vncSessionLock: Promise<void> = Promise.resolve();
+const maxVncSessions = 2;
 const maxOutput = 256_000;
 const maxBinaryWriteBytes = 100_000_000;
 const maxBinaryChunkCharacters = 64_000;
@@ -36,6 +43,9 @@ const binaryTransfers = new Map<string, {
 
 if (token && (token.length < 24 || token === "troque-por-um-token-longo")) {
   throw new Error("MCP_API_TOKEN, quando definido, precisa ter pelo menos 24 caracteres.");
+}
+if (token && oauthConfig) {
+  throw new Error("Configure OAuth Auth0 ou MCP_API_TOKEN, não os dois ao mesmo tempo.");
 }
 if (accessMode !== "full" && accessMode !== "restricted") {
   throw new Error("ACCESS_MODE deve ser 'full' ou 'restricted'.");
@@ -233,9 +243,9 @@ function decodeUtf8(buffer: Buffer): string | undefined {
   catch { return undefined; }
 }
 
-function runDesktopCommand(command: string, args: string[]): Promise<string> {
+function runDesktopCommand(command: string, args: string[], env: NodeJS.ProcessEnv = process.env): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { shell: false, windowsHide: true, env: process.env });
+    const child = spawn(command, args, { shell: false, windowsHide: true, env });
     let output = "";
     let errorOutput = "";
     const append = (current: string, chunk: Buffer) => (current + chunk.toString("utf8")).slice(-maxOutput);
@@ -249,13 +259,106 @@ function runDesktopCommand(command: string, args: string[]): Promise<string> {
   });
 }
 
+function getVncSession(id: string): VncSession {
+  const session = vncSessions.get(id);
+  if (!session) throw new Error("Sessão VNC não encontrada ou já encerrada. Consulte list_vnc_sessions.");
+  return session;
+}
+
+async function stopVncSession(session: VncSession): Promise<void> {
+  if (session.display === process.env.DISPLAY) {
+    throw new Error(`A tela VNC principal (${session.display}) é gerenciada pelo container e não pode ser encerrada como sessão independente.`);
+  }
+  for (const child of [...session.children].reverse()) {
+    if (child.pid && child.exitCode === null) {
+      try { process.kill(-child.pid, "SIGTERM"); }
+      catch { child.kill("SIGTERM"); }
+    }
+  }
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await rm(session.home, { recursive: true, force: true });
+}
+
+async function createVncSession(): Promise<VncSession> {
+  let release!: () => void;
+  const previous = vncSessionLock;
+  vncSessionLock = new Promise<void>((resolve) => { release = resolve; });
+  await previous;
+  try {
+    if (process.env.ENABLE_VNC_SESSIONS !== "true") throw new Error("Sessões VNC independentes estão disponíveis no ambiente Docker com ENABLE_VNC_SESSIONS=true.");
+    if (process.env.HOST_DISPLAY === "true") throw new Error("As sessões VNC independentes exigem o modo de display virtual; desative HOST_DISPLAY.");
+    if (vncSessions.size >= maxVncSessions) throw new Error("O limite de duas telas VNC simultâneas já foi atingido.");
+    const usedSlots = new Set([...vncSessions.values()].map((session) => session.slot));
+    const actualSlot = (usedSlots.has(0) ? 1 : 0) as 0 | 1;
+    const session: VncSession = {
+      id: randomUUID(),
+      slot: actualSlot,
+      display: `:${100 + actualSlot}`,
+      port: 6082 + actualSlot,
+      home: path.join("/tmp", `commander-vnc-${randomUUID()}`),
+      children: [],
+    };
+    await mkdir(session.home, { recursive: true });
+    const env = { ...process.env, DISPLAY: session.display, HOME: session.home };
+    const rfbPort = 5902 + actualSlot;
+    const launch = (command: string, args: string[]) => {
+      const child = spawn(command, args, { shell: false, windowsHide: true, env, stdio: "ignore", detached: true });
+      session.children.push(child);
+      child.on("error", (error) => console.error(`Falha na sessão VNC ${session.id} (${command}): ${error.message}`));
+      return child;
+    };
+    launch("Xvfb", [session.display, "-screen", "0", "1440x900x24", "-nolisten", "tcp", "-ac"]);
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    if (session.children[0].exitCode !== null) {
+      await stopVncSession(session);
+      throw new Error(`Não foi possível iniciar o display virtual ${session.display}.`);
+    }
+    launch("startxfce4", []);
+    launch("x11vnc", ["-display", session.display, "-forever", "-shared", "-nopw", "-localhost", "-rfbport", String(rfbPort)]);
+    launch("websockify", ["--web=/usr/share/novnc", String(session.port), `localhost:${rfbPort}`]);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const failed = session.children.find((child) => child.exitCode !== null);
+    if (failed) {
+      await stopVncSession(session);
+      throw new Error(`Não foi possível iniciar todos os serviços da tela ${session.display}.`);
+    }
+    vncSessions.set(session.id, session);
+    await audit({ type: "vnc_session_create", session_id: session.id, display: session.display, port: session.port });
+    return session;
+  } finally {
+    release();
+  }
+}
+
 function createMcpServer(): McpServer {
-const server = new McpServer({ name: "desktop-commander-local", version: "0.1.0" });
+const server = new McpServer({ name: "desktop-commander-local", version: "1.2.0" });
+server.tool("create_vnc_session", "Cria uma tela VNC independente. O servidor permite até duas sessões simultâneas.", {}, async () => {
+  const session = await createVncSession();
+  const host = process.env.VNC_PUBLIC_HOST ?? "localhost";
+  return text({ session_id: session.id, display: session.display, url: `http://${host}:${session.port}/vnc.html?autoconnect=true&resize=remote` });
+});
+server.tool("list_vnc_sessions", "Lista as telas VNC ativas neste servidor MCP.", {}, async () => {
+  return text([...vncSessions.values()].map(({ id, display, slot }) => ({
+    session_id: id,
+    display,
+    url: `http://${process.env.VNC_PUBLIC_HOST ?? "localhost"}:${6082 + slot}/vnc.html?autoconnect=true&resize=remote`,
+  })));
+});
+server.tool("close_vnc_session", "Encerra uma tela VNC independente e libera uma vaga. A tela principal do container não pode ser encerrada por esta ferramenta.", { session_id: z.string().uuid() }, async ({ session_id }) => {
+  const session = getVncSession(session_id);
+  await stopVncSession(session);
+  vncSessions.delete(session_id);
+  await audit({ type: "vnc_session_close", session_id, display: session.display });
+  return text({ closed: true, session_id });
+});
 server.tool("capture_screenshot", "Captura a tela atual ou uma janela específica pelo título. A janela selecionada é trazida para frente antes da captura.", {
   window_title: z.string().min(1).optional(),
-}, async ({ window_title }) => {
+  session_id: z.string().uuid().optional(),
+}, async ({ window_title, session_id }) => {
+  const session = session_id ? getVncSession(session_id) : undefined;
+  const env = session ? { ...process.env, DISPLAY: session.display, HOME: session.home } : process.env;
   if (window_title) {
-    const stdout = await runDesktopCommand("wmctrl", ["-l"]);
+    const stdout = await runDesktopCommand("wmctrl", ["-l"], env);
     const windows = stdout.split(/\r?\n/).flatMap((line) => {
       const match = /^\s*(0x[0-9a-f]+)\s+\S+\s+\S+\s+(.*)$/i.exec(line);
       return match ? [{ id: match[1], title: match[2] }] : [];
@@ -264,13 +367,13 @@ server.tool("capture_screenshot", "Captura a tela atual ou uma janela específic
     const matches = windows.filter((window) => window.title.toLocaleLowerCase().includes(query));
     if (matches.length === 0) throw new Error(`Nenhuma janela corresponde ao título "${window_title}".`);
     if (matches.length > 1) throw new Error(`Mais de uma janela corresponde a "${window_title}": ${matches.map((window) => window.title).join(", ")}. Informe um título mais específico.`);
-    await runDesktopCommand("wmctrl", ["-ia", matches[0].id]);
+    await runDesktopCommand("wmctrl", ["-ia", matches[0].id], env);
     await new Promise((resolve) => setTimeout(resolve, 300));
   }
 
   const screenshotPath = path.join(stateRoot, `screenshot-${randomUUID()}.png`);
   try {
-    await runDesktopCommand("scrot", [...(window_title ? ["--focused"] : []), screenshotPath]);
+    await runDesktopCommand("scrot", [...(window_title ? ["--focused"] : []), screenshotPath], env);
     const image = await readFile(screenshotPath);
     if (image.length > 10_000_000) throw new Error("Captura maior que o limite de 10 MB para uma única resposta MCP.");
     return {
@@ -572,8 +675,9 @@ server.tool("search_file_contents", "Busca texto literal em arquivos UTF-8 dentr
 
 if (processToolsEnabled) {
   server.tool("start_process", "Executa um processo conforme ACCESS_MODE. No modo restrito, command deve ser um nome definido em ACCESS_POLICY_FILE; args só são aceitos quando allowArgs=true para esse comando.", {
-    command: z.string().min(1), args: z.array(z.string()).default([]), cwd: z.string().default("."),
-  }, async ({ command, args, cwd }) => {
+    command: z.string().min(1), args: z.array(z.string()).default([]), cwd: z.string().default("."), session_id: z.string().uuid().optional(),
+  }, async ({ command, args, cwd, session_id }) => {
+    const session = session_id ? getVncSession(session_id) : undefined;
     const { target: workingDirectory, boundary } = resolveAllowedPath(cwd);
     await verifyNoSymlinkEscape(workingDirectory, boundary);
     const configuredCommand = accessMode === "restricted" ? accessPolicy.commands?.[command] : undefined;
@@ -587,8 +691,8 @@ if (processToolsEnabled) {
     const safeArgs = args.map((arg, index) => index > 0 && /^--?(?:token|password|passwd|secret|api[_-]?key|authorization)$/i.test(args[index - 1]) ? "[REDACTED]" : redactSecret(arg));
     await audit({ type: "command", process_id: id, command: redactSecret(command), args: safeArgs, cwd: workingDirectory, elevated: false });
     const child = configuredCommand
-      ? spawn(configuredCommand.executable, [...(configuredCommand.args ?? []), ...(configuredCommand.allowArgs ? args : [])], { cwd: workingDirectory, shell: false, windowsHide: true, env: process.env })
-      : spawn(command, { cwd: workingDirectory, shell: true, windowsHide: true, env: process.env });
+      ? spawn(configuredCommand.executable, [...(configuredCommand.args ?? []), ...(configuredCommand.allowArgs ? args : [])], { cwd: workingDirectory, shell: false, windowsHide: true, env: session ? { ...process.env, DISPLAY: session.display, HOME: session.home } : process.env })
+      : spawn(command, { cwd: workingDirectory, shell: true, windowsHide: true, env: session ? { ...process.env, DISPLAY: session.display, HOME: session.home } : process.env });
     const record = { child, output: "", done: false, exitCode: null as number | null };
     processes.set(id, record);
     const append = (chunk: Buffer) => { record.output = (record.output + chunk.toString("utf8")).slice(-maxOutput); };
@@ -679,9 +783,43 @@ return server;
 const app = express();
 app.use(express.json({ limit: "140mb" }));
 app.use(express.static(path.resolve("./public")));
+app.get("/api/vnc-sessions", (_req, res) => {
+  const host = process.env.VNC_PUBLIC_HOST ?? "localhost";
+  res.setHeader("Cache-Control", "no-store");
+  res.json([...vncSessions.values()].map(({ id, display, slot }) => ({
+    session_id: id,
+    display,
+    url: `http://${host}:${6082 + slot}/vnc.html?autoconnect=true&resize=remote`,
+  })));
+});
 app.get("/health", (_req, res) => res.json({ status: "ok", name: "desktop-commander-local", access_mode: accessMode, process_tools: processToolsEnabled, docker_tools: dockerToolsEnabled }));
+if (oauthConfig) {
+  const activeOAuthConfig = oauthConfig;
+  app.get(["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"], (_req, res) => {
+    res.setHeader("Cache-Control", "public, max-age=300");
+    res.json(protectedResourceMetadata(activeOAuthConfig));
+  });
+}
 app.all("/mcp", async (req, res) => {
-  if (token) {
+  if (verifyOAuthToken && oauthConfig) {
+    const authorization = req.header("authorization") ?? "";
+    const match = /^Bearer\s+(\S+)$/i.exec(authorization);
+    let authorized = false;
+    if (match) {
+      try {
+        authorized = await verifyOAuthToken(match[1]);
+      } catch (error) {
+        console.error("OAuth token verification unavailable", error);
+        res.status(503).json({ error: "OAuth token verification unavailable" });
+        return;
+      }
+    }
+    if (!authorized) {
+      res.setHeader("WWW-Authenticate", oauthChallenge(oauthConfig));
+      res.status(401).json({ error: "Unauthorized" });
+      return;
+    }
+  } else if (token) {
     const authorization = req.header("authorization") ?? "";
     if (!authorization.startsWith("Bearer ") || !safeTokenEqual(authorization.slice(7), token)) {
       res.status(401).json({ error: "Unauthorized" });

@@ -12,6 +12,7 @@ services:
       ACCESS_POLICY_FILE: /app/access-policy.json
       ENABLE_PROCESS_TOOLS: ${ENABLE_PROCESS_TOOLS:-false}
       ENABLE_DOCKER_TOOLS: ${ENABLE_DOCKER_TOOLS:-false}
+      ENABLE_VNC_SESSIONS: "true"
       COMMANDER_STATE_DIR: /var/lib/commander
       SNAPSHOT_MAX_BYTES: ${SNAPSHOT_MAX_BYTES:-25000000}
       SNAPSHOT_RETENTION: ${SNAPSHOT_RETENTION:-100}
@@ -40,9 +41,14 @@ services:
         target: /usr/share/glvnd/egl_vendor.d/10_nvidia.json
         read_only: true
     ports:
+      - "127.0.0.1:3333:3333"
       - "127.0.0.1:6081:6080"
+      - "127.0.0.1:6082:6082"
+      - "127.0.0.1:6083:6083"
     expose:
       - "3333"
+      - "6082"
+      - "6083"
 
   cloudflared:
     image: cloudflare/cloudflared:latest

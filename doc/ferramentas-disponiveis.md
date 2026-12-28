@@ -4,11 +4,36 @@ Este servidor anuncia ferramentas MCP somente para o endpoint `/mcp`. A
 disponibilidade muda com `ACCESS_MODE`, `ENABLE_PROCESS_TOOLS` e `ENABLE_DOCKER_TOOLS`; use
 `tools/list` em um cliente MCP para confirmar o conjunto ativo.
 
+## Sessões VNC independentes
+
+O MCP gerencia até duas sessões VNC independentes simultâneas. Use
+`create_vnc_session` para reservar uma tela; a resposta contém `session_id`,
+display e URL noVNC. Cada sessão inicia seu próprio display virtual sob
+demanda. Use `list_vnc_sessions` para consultar as sessões e
+`close_vnc_session` para liberar uma vaga.
+
+A tela principal do container (`DISPLAY` padrão, normalmente `:99`) é iniciada
+junto com o VNC e não pode ser encerrada por `close_vnc_session`. Essa
+ferramenta só encerra sessões independentes criadas por `create_vnc_session`.
+
+Passe o `session_id` a `capture_screenshot` e, quando habilitada, a
+`start_process` para direcionar capturas e novos aplicativos à tela escolhida.
+Sem `session_id`, essas ferramentas continuam usando o display padrão.
+O modo `--host-display` não aceita sessões independentes.
+
+```json
+{"name":"create_vnc_session","arguments":{}}
+```
+
+```json
+{"name":"capture_screenshot","arguments":{"session_id":"<id-da-sessao>"}}
+```
+
 ## Ferramentas de tela
 
 | Ferramenta | Parâmetros | Uso |
 |---|---|---|
-| `capture_screenshot` | `window_title` (opcional) | Captura a tela inteira ou uma janela cujo título contenha o texto informado. A janela selecionada é trazida para frente e a imagem PNG é retornada diretamente pelo MCP. |
+| `capture_screenshot` | `window_title` (opcional), `session_id` (opcional) | Captura a tela inteira ou uma janela cujo título contenha o texto informado. A janela selecionada é trazida para frente e a imagem PNG é retornada diretamente pelo MCP. |
 
 Use `window_title` para evitar que outra janela cobrindo o aplicativo apareça na captura. Se mais de uma janela corresponder, informe um trecho mais específico. A captura funciona no display X11 do container; não captura janelas de outro display ou host.
 
@@ -107,7 +132,7 @@ As quatro ferramentas abaixo são anunciadas somente quando
 
 | Ferramenta | Parâmetros | Uso |
 |---|---|---|
-| `start_process` | `command`; `args` (lista, padrão `[]`); `cwd` (padrão `.`) | Inicia um processo assíncrono e retorna `process_id` e `pid`. |
+| `start_process` | `command`; `args` (lista, padrão `[]`); `cwd` (padrão `.`); `session_id` (opcional) | Inicia um processo assíncrono e retorna `process_id` e `pid`. Com `session_id`, abre a interface gráfica na tela VNC indicada. |
 | `read_process_output` | `process_id`; `clear` (booleano, padrão `false`) | Lê a saída acumulada e informa se ainda está em execução e o código de saída. |
 | `list_processes` | Nenhum | Lista processos iniciados pelo servidor, com `process_id`, `pid`, estado e código de saída. |
 | `kill_process` | `process_id` | Envia `SIGTERM` ao processo. |

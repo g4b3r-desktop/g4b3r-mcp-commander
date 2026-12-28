@@ -18,6 +18,7 @@ O endpoint MCP fica em `http://127.0.0.1:3333/mcp`. Para o ChatGPT Web, configur
 - [Instalação e configuração inicial](./doc/instalacao.md)
 - [Docker, display, áudio e GPU NVIDIA](./doc/docker-e-gpu.md)
 - [Cloudflare e Secure MCP Tunnel](./doc/cloudflare-e-tuneis.md)
+- [Autenticação OAuth com Auth0](./doc/autenticacao-oauth.md)
 - [Modos de acesso e ferramentas](./doc/acesso-e-ferramentas.md)
 - [Histórico, snapshots e controle do Docker](./doc/acesso-e-ferramentas.md#histórico-snapshots-e-restauração)
 - [Catálogo das ferramentas disponíveis](./doc/ferramentas-disponiveis.md)
